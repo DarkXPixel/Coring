@@ -72,19 +72,20 @@ flowchart TD
 | `mem`                                           | `HandlePool` (generation handles), `Region` (mmap slab), `ChunkPool` + `ChunkQueue` (relay/body queues) | no                |
 | `config`                                        | Snapshot types, TOML loader, validator, diff                                        | **no** (testable anywhere)    |
 | `obs`                                           | Per-worker metric shards, histograms, SPSC ring, access-log record                  | no                            |
-| `http`                                          | Sans-IO HTTP building blocks: `BodyStream` (bounded credit-based body queue). `Exchange`, `HeaderBlock`: M4.1+ | **no** (testable anywhere) |
+| `http`                                          | Sans-I/O `Exchange`, bounded `BodyStream`s, and protocol-neutral handler logic      | **no** (testable anywhere) |
 | `io`                                            | `Ring`, `BufferRing`, `OpTag`, `TimerWheel`, `ConnCore`, `ConnPool<T>`, `IoContext` | yes                           |
 | `net`                                           | Listening sockets (control thread); `UpstreamDialer` (worker: pick + connect + retry) | `UpstreamDialer` only         |
-| `proto/http1`                                   | Sans-IO request-head parser (body framing: M4)                                      | no                            |
+| `proto/http1`, `proto/http1session`              | Sans-I/O HTTP/1 parsing, framing, serialization and server session                 | no                            |
 | `proto/l4`                                      | `EchoConn` (reference), `L4Conn` (TCP relay, M3; queues are `mem/ChunkQueue`); UDP relay (M9)     | via `io`                      |
-| `proto/http1conn`, `proto/http2`, `proto/http3` | `Http1Conn` (answers 501/400), `Http2Conn`, `Http3Conn` operational stubs           | via `io`                      |
+| `proto/http1conn`, `proto/http2`, `proto/http3` | `Http1Conn` drives the HTTP/1 session and handlers. HTTP/2 and HTTP/3 are stubs.    | via `io`                      |
 | `upstream`                                      | `UpstreamPool`: backend pick, passive health, reload epochs (M3)                    | no                            |
-| `tls`, `handlers`                               | Design stubs for M4/M5                                                              | –                             |
+| `tls`                                           | Interface-only today. M5 adds the sans-I/O OpenSSL adapter.                         | no                            |
+| `handlers`                                      | Static-file root preparation and pinned-root access                                 | via `io`                      |
 | `control`                                       | Unix-socket admin server                                                            | no                            |
 | `runtime`                                       | `Worker`, `WorkerGroup`, `Mailbox`, `ConfigManager`, `Daemon`                       | via `io`                      |
 
-`config` and `proto/http1` deliberately do not depend on `io`: parsing and
-validation are pure data transforms and are unit-tested/fuzzed without a ring.
+`config`, `http`, `mem`, `proto/http1` and `proto/http1session` remain independent
+of `io`. Keep the CMake link graph and include allowlist aligned.
 
 ## 3. Threads
 
@@ -216,12 +217,11 @@ at startup. A protocol with no listener has capacity 0 and allocates nothing.
   load; unrecoverable ring failure → `std::terminate()` so the supervisor
   restarts the process (the only remaining `terminate` in `Worker::run`).
 
-## 7. Planned data path (HTTP/1.1 reverse proxy, M4)
+## 7. HTTP/1.1 data path (M4)
 
-> The sketch below is the H1-only view. The proposed generalization across
-> H1/H2/H3, TLS and static files (neutral Exchange layer, session lifecycles)
-> is the draft [ADR 0010](adr/0010-m4-exchange-layer-sessions-tls-static.md);
-> nothing in it is implemented.
+The sketch covers the plaintext HTTP/1 path. The shared Exchange layer and
+protocol adapter design are described in the accepted
+[ADR 0010](adr/0010-m4-exchange-layer-sessions-tls-static.md).
 
 ```mermaid
 flowchart TD
@@ -229,8 +229,8 @@ flowchart TD
   B --> C[recv, provided buffer]
   C --> D[Http1 parse_head]
   D -->|NeedMore: copy to bounded staging| C
-  D -->|Done| E[WorkerRouting.match]
-  E -->|Static| F[StaticFile: fd cache, splice or read+send]
+  D -->|Done| E[ConfigSnapshot.match]
+  E -->|Static| F["StaticFile: open, statx, bounded read"]
   E -->|Proxy| G[UpstreamPool: reuse keep-alive or connect]
   E -->|Respond/Redirect| H[serialize + send]
   G --> I[Relay: bounded queue per direction]
@@ -275,8 +275,13 @@ Parsers and framers are **sans-IO**: bytes in, events out, no sockets.
 - **HTTP/3** (M10): ngtcp2 + nghttp3, UDP GSO/GRO, multishot `recvmsg`; encode
   the worker id in the connection ID and steer with a reuseport eBPF program,
   because QUIC connections migrate between 4-tuples.
-- **TLS** (M5): OpenSSL with memory BIOs; the library never touches the socket.
-  `SSL_CTX` objects are built on the control thread and shared read-only.
+- **TLS** (M5): `TlsSession` will run OpenSSL with memory BIOs and expose
+  plaintext and ciphertext progress without fd access. The I/O-facing
+  transport will drive it through counted operations and feed the existing
+  HTTP/1 session. The control thread will publish prepared contexts alongside
+  the configuration snapshot. Allocate bounded transport storage and verify
+  OpenSSL's own data-path allocation and synchronization behavior before
+  wiring it into the worker. [M5 plan](../TODO.md#m5-tls-implementation-plan)
 - **L4** (M3): implemented; see `proto/l4/TcpRelay.hpp` and ADR 0009. UDP is M9.
   ADR 0009 covers L4 passthrough only. HTTP/1/2/3 upstream session pooling, the
   protocol-neutral request/response relay layer, sans-IO TLS and static-file

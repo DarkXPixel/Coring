@@ -17,9 +17,11 @@ using ConfigResult = std::expected<ParsedConfig, std::string>;
 [[nodiscard]] ConfigResult load_config_file(const std::string &path);
 
 // Semantic checks: duplicate names/addresses, unsupported protocols, limit
-// sanity, pool sizes. Returns the first problem found.
+// sanity, pool sizes. Pass the startup runtime on reload to validate the TLS
+// limit against the HTTP/1 capacity already reserved.
 [[nodiscard]] std::expected<void, std::string>
-validate_config(const ParsedConfig &cfg);
+validate_config(const ParsedConfig &cfg,
+                const RuntimeConfig *running = nullptr);
 
 // Pure: effective per-worker pool capacities.
 //   * a pool with an explicit [runtime.pools] size gets exactly that;

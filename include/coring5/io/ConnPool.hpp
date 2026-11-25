@@ -13,6 +13,7 @@
 
 #include "coring5/io/ConnCore.hpp"
 #include "coring5/mem/HandlePool.hpp"
+#include <utility>
 
 namespace Coring5 {
 
@@ -23,13 +24,14 @@ public:
   // Creates, binds and starts a connection. On success `fd` has been moved into
   // the connection. Returns nullptr and leaves `fd` untouched when the pool is
   // full (the caller counts the rejection; `fd` closes with its owner).
-  [[nodiscard]] T *spawn(IoContext &ctx, FdOwner &fd) {
+  template <class... Args>
+  [[nodiscard]] T *spawn(IoContext &ctx, FdOwner &fd, Args &&...args) {
     auto [h, conn] = pool_.template create<T>(std::move(fd));
     if (conn == nullptr) [[unlikely]] {
       return nullptr;
     }
     conn->core.bind(ConnRef{T::kPool, h});
-    conn->start(ctx);
+    conn->start(ctx, std::forward<Args>(args)...);
     return conn;
   }
 
@@ -88,7 +90,7 @@ public:
   // Only the worker, at a safe point, for connections that reached Closed.
   bool destroy(Handle h) noexcept { return pool_.destroy(h); }
 
-  [[nodiscard]] const T *get(Handle h) noexcept { return pool_.get(h); }
+  [[nodiscard]] T *get(Handle h) noexcept { return pool_.get(h); }
 
   [[nodiscard]] uint32_t live() const noexcept { return pool_.live(); }
   [[nodiscard]] uint32_t capacity() const noexcept { return pool_.capacity(); }

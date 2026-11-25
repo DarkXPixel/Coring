@@ -44,6 +44,8 @@ struct RuntimeConfig {
   // must be >= that sum and <= 8 MiB. Restart-only (part of equality); every
   // load and reload is checked against the EFFECTIVE size below.
   uint32_t http1_stage_bytes{0};
+  static constexpr uint32_t kMaxTlsSessions = 64;
+  uint32_t tls_sessions_per_worker{0}; // fixed limit, reserved on enable
   // Effective stage size workers allocate. Computed by parse_config(); NOT part
   // of equality (auto mode follows the limits); like pool_capacity, the first
   // configuration fixes it and reloads must fit.
@@ -70,8 +72,9 @@ struct RuntimeConfig {
            ring_sq_entries == o.ring_sq_entries &&
            ring_cq_entries == o.ring_cq_entries &&
            relay_memory_mib == o.relay_memory_mib &&
-           http1_stage_bytes == o.http1_stage_bytes && tick == o.tick &&
-           drain_timeout == o.drain_timeout &&
+           http1_stage_bytes == o.http1_stage_bytes &&
+           tls_sessions_per_worker == o.tls_sessions_per_worker &&
+           tick == o.tick && drain_timeout == o.drain_timeout &&
            reload_ack_timeout == o.reload_ack_timeout && pools == o.pools;
   }
 };
@@ -128,12 +131,29 @@ struct ListenerSpec {
   std::string tls;          // certificate set name (M5)
 };
 
+struct CertificateFiles {
+  std::string cert_file; // leaf followed by any intermediates, PEM
+  std::string key_file;  // unencrypted PEM
+};
+
+struct SniCertificateSpec {
+  std::string name;
+  CertificateFiles files;
+};
+
+struct CertificateSetSpec {
+  std::string name;
+  CertificateFiles fallback;
+  std::vector<SniCertificateSpec> sni;
+};
+
 struct ConfigSnapshot {
   uint64_t generation{0};
   Limits limits;
   std::vector<ListenerSpec> listeners;
   std::vector<UpstreamSpec> upstreams;
   RouteSets routes;
+  std::vector<CertificateSetSpec> certificate_sets;
 
   // Control thread only, after validation and stable upstream ID assignment.
   void install_routes(RouteSets sets);
@@ -187,6 +207,7 @@ struct ParsedConfig {
   std::vector<UpstreamSpec> upstreams;
   RouteSets routes;
   AccessLogConfig access_log{};
+  std::vector<CertificateSetSpec> certificate_sets;
 };
 
 } // namespace Coring5

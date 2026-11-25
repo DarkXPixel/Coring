@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Coring5 / Static Test Bench</title>
+    <style>
+      :root {
+        --bg: #0c0f14;
+        --surface: #131822;
+        --surface-2: #19202e;
+        --border: #263042;
+        --text: #e6edf7;
+        --muted: #8b9bb4;
+        --accent: #5eead4;
+        --accent-2: #60a5fa;
+        --ok: #34d399;
+        --warn: #fbbf24;
+        --err: #f87171;
+        --mono:
+          ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+          "Liberation Mono", monospace;
+        --sans:
+          ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
+          "Segoe UI", Roboto, sans-serif;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100vh;
+        font-family: var(--sans);
+        background:
+          radial-gradient(
+            900px 500px at 15% -10%,
+            rgba(94, 234, 212, 0.08),
+            transparent 60%
+          ),
+          radial-gradient(
+            800px 500px at 85% 0%,
+            rgba(96, 165, 250, 0.08),
+            transparent 60%
+          ),
+          var(--bg);
+        color: var(--text);
+        line-height: 1.5;
+      }
+
+      .wrap {
+        max-width: 980px;
+        margin: 0 auto;
+        padding: 36px 20px 64px;
+      }
+
+      header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        margin-bottom: 24px;
+        padding-bottom: 20px;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .title-group h1 {
+        margin: 0 0 6px;
+        font-size: 1.5rem;
+        font-weight: 650;
+        letter-spacing: -0.02em;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+
+      .badge {
+        font-family: var(--mono);
+        font-size: 0.72rem;
+        font-weight: 600;
+        color: var(--accent);
+        background: rgba(94, 234, 212, 0.1);
+        border: 1px solid rgba(94, 234, 212, 0.25);
+        padding: 2px 8px;
+        border-radius: 999px;
+      }
+
+      .subtitle {
+        margin: 0;
+        color: var(--muted);
+        font-size: 0.92rem;
+      }
+
+      .meta-bar {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+        gap: 12px;
+        margin-bottom: 20px;
+      }
+
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 16px;
+      }
+
+      .stat-label {
+        font-size: 0.75rem;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--muted);
+        margin-bottom: 6px;
+      }
+
+      .stat-value {
+        font-family: var(--mono);
+        font-size: 0.92rem;
+        color: var(--text);
+        word-break: break-all;
+      }
+
+      .controls {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        margin-bottom: 18px;
+      }
+
+      button {
+        font-family: var(--sans);
+        font-size: 0.88rem;
+        font-weight: 550;
+        color: var(--text);
+        background: var(--surface-2);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 9px 14px;
+        cursor: pointer;
+        transition:
+          border-color 0.15s ease,
+          transform 0.08s ease,
+          background 0.15s ease;
+      }
+
+      button:hover {
+        border-color: var(--accent);
+        background: #1f283a;
+      }
+
+      button:active {
+        transform: translateY(1px);
+      }
+
+      button.primary {
+        background: rgba(94, 234, 212, 0.14);
+        border-color: rgba(94, 234, 212, 0.4);
+        color: var(--accent);
+      }
+
+      button.primary:hover {
+        background: rgba(94, 234, 212, 0.22);
+      }
+
+      .console {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        overflow: hidden;
+      }
+
+      .console-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 10px 14px;
+        background: var(--surface-2);
+        border-bottom: 1px solid var(--border);
+        font-family: var(--mono);
+        font-size: 0.8rem;
+        color: var(--muted);
+      }
+
+      pre {
+        margin: 0;
+        padding: 16px;
+        font-family: var(--mono);
+        font-size: 0.82rem;
+        line-height: 1.55;
+        overflow-x: auto;
+        white-space: pre-wrap;
+        word-break: break-word;
+        min-height: 220px;
+      }
+
+      .ok {
+        color: var(--ok);
+      }
+      .warn {
+        color: var(--warn);
+      }
+      .err {
+        color: var(--err);
+      }
+      .info {
+        color: var(--accent-2);
+      }
+      .dim {
+        color: var(--muted);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <div class="title-group">
+          <h1>Test Bench <span class="badge">HTTP/1.1</span></h1>
+          <p class="subtitle">
+            Проверка отдачи статики, заголовков, диапазонов и проксируемых
+            маршрутов
+          </p>
+        </div>
+      </header>
+
+      <section class="meta-bar">
+        <div class="card">
+          <div class="stat-label">Origin</div>
+          <div class="stat-value" id="origin-val">—</div>
+        </div>
+        <div class="card">
+          <div class="stat-label">Текущий путь</div>
+          <div class="stat-value" id="path-val">—</div>
+        </div>
+        <div class="card">
+          <div class="stat-label">Локальное время</div>
+          <div class="stat-value" id="time-val">—</div>
+        </div>
+      </section>
+
+      <div class="controls">
+        <button
+          class="primary"
+          onclick="runProbe('GET', window.location.pathname || '/')"
+        >
+          GET текущий путь
+        </button>
+        <button onclick="runProbe('HEAD', window.location.pathname || '/')">
+          HEAD текущий путь
+        </button>
+        <button onclick="runProbe('GET', '/file.txt', { Range: 'bytes=0-15' })">
+          Range 0-15 (/file.txt)
+        </button>
+        <button onclick="runProbe('GET', '/api')">Запрос /api</button>
+        <button onclick="clearLog()">Очистить вывод</button>
+      </div>
+
+      <section class="console">
+        <div class="console-head">
+          <span>response inspector</span>
+          <span id="status-pill">ready</span>
+        </div>
+        <pre
+          id="out"
+        ><span class="dim">Нажмите кнопку выше, чтобы отправить тестовый запрос и посмотреть статус, тайминг и заголовки.</span></pre>
+      </section>
+    </div>
+
+    <script>
+      const originEl = document.getElementById("origin-val");
+      const pathEl = document.getElementById("path-val");
+      const timeEl = document.getElementById("time-val");
+      const outEl = document.getElementById("out");
+      const pillEl = document.getElementById("status-pill");
+
+      originEl.textContent = window.location.origin || "file://";
+      pathEl.textContent = `${window.location.pathname}${window.location.search}`;
+
+      function tick() {
+        timeEl.textContent = new Date().toLocaleTimeString("ru-RU", {
+          hour12: false,
+        });
+      }
+      tick();
+      setInterval(tick, 1000);
+
+      function escapeHtml(str) {
+        return String(str)
+          .replaceAll("&", "&amp;")
+          .replaceAll("<", "&lt;")
+          .replaceAll(">", "&gt;");
+      }
+
+      function clearLog() {
+        outEl.innerHTML = '<span class="dim">Лог очищен.</span>';
+        pillEl.textContent = "ready";
+        pillEl.className = "";
+      }
+
+      async function runProbe(method, targetPath, extraHeaders = {}) {
+        const start = performance.now();
+        pillEl.textContent = "requesting...";
+        pillEl.className = "info";
+
+        try {
+          const res = await fetch(targetPath, {
+            method,
+            headers: extraHeaders,
+            cache: "no-store",
+          });
+          const elapsed = (performance.now() - start).toFixed(2);
+          const bodyText =
+            method === "HEAD" ? "[HEAD: тело отсутствует]" : await res.text();
+          const headersList = Array.from(res.headers.entries())
+            .map(([k, v]) => `  ${k}: ${v}`)
+            .join("\n");
+
+          const statusClass =
+            res.ok || res.status === 206
+              ? "ok"
+              : res.status >= 500
+                ? "err"
+                : "warn";
+          pillEl.textContent = `${res.status} (${elapsed} ms)`;
+          pillEl.className = statusClass;
+
+          const snippet =
+            bodyText.length > 600
+              ? `${bodyText.slice(0, 600)}\n... (${bodyText.length} bytes total)`
+              : bodyText;
+
+          outEl.innerHTML =
+            `<span class="info">&gt; ${escapeHtml(method)} ${escapeHtml(targetPath)}</span>\n` +
+            `<span class="${statusClass}">&lt; HTTP ${res.status} ${escapeHtml(res.statusText)}</span> <span class="dim">(${elapsed} ms)</span>\n` +
+            `<span class="dim">Headers:</span>\n${escapeHtml(headersList || "  (none)")}\n\n` +
+            `<span class="dim">Body:</span>\n${escapeHtml(snippet)}`;
+        } catch (err) {
+          const elapsed = (performance.now() - start).toFixed(2);
+          pillEl.textContent = `error (${elapsed} ms)`;
+          pillEl.className = "err";
+          outEl.innerHTML =
+            `<span class="info">&gt; ${escapeHtml(method)} ${escapeHtml(targetPath)}</span>\n` +
+            `<span class="err">Fetch failed (${elapsed} ms): ${escapeHtml(err && err.message ? err.message : String(err))}</span>`;
+        }
+      }
+    </script>
+  </body>
+</html>

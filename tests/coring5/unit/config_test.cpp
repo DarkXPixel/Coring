@@ -53,6 +53,9 @@ TEST(Config, SyntaxAndTypeErrorsAreReported) {
       "[[listener]]\nname = \"a\"\naddress = \"bad\"")); // bad addr
   EXPECT_FALSE(parse_config(
       "[[listener]]\nname = \"a\"\naddress = \":80\"\nprotocol = \"gopher\""));
+  EXPECT_FALSE(parse_config(
+      "[[listener]]\nname = \"web\"\naddress = \":443\"\n"
+      "protocol = \"http1\"\ntls = true"));
 }
 
 TEST(Config, SemanticValidation) {
@@ -77,6 +80,105 @@ TEST(Config, SemanticValidation) {
 
 TEST(Config, MissingFile) {
   EXPECT_FALSE(load_config_file("/nonexistent/coring.toml"));
+}
+
+TEST(Config, CertificateSetsValidateWithoutOpeningFiles) {
+  auto parsed = parse_config(R"(
+[runtime]
+tls_sessions_per_worker = 1
+
+[[listener]]
+name = "web"
+address = "127.0.0.1:0"
+protocol = "http1"
+tls = "edge"
+
+[[certificate_set]]
+name = "edge"
+cert_file = "/nonexistent/default.pem"
+key_file = "/nonexistent/default.key"
+
+[[certificate_set.sni]]
+name = "Site.example"
+cert_file = "/nonexistent/site.pem"
+key_file = "/nonexistent/site.key"
+)");
+  ASSERT_TRUE(parsed);
+  ASSERT_TRUE(validate_config(*parsed));
+  auto without_limit = *parsed;
+  without_limit.runtime.tls_sessions_per_worker = 0;
+  EXPECT_FALSE(validate_config(without_limit));
+  EXPECT_EQ(parsed->listeners.front().tls, "edge");
+  ASSERT_EQ(parsed->certificate_sets.size(), 1U);
+  ASSERT_EQ(parsed->certificate_sets.front().sni.size(), 1U);
+  EXPECT_EQ(parsed->certificate_sets.front().sni.front().name, "Site.example");
+}
+
+TEST(Config, TlsLimitFitsStartupHttp1Capacity) {
+  auto config = parse_config(R"(
+[runtime]
+tls_sessions_per_worker = 2
+
+[[listener]]
+name = "web"
+address = "127.0.0.1:0"
+protocol = "http1"
+max_connections = 2
+)");
+  ASSERT_TRUE(config) << config.error();
+  ASSERT_TRUE(validate_config(*config));
+  EXPECT_EQ(config->runtime.tls_sessions_per_worker, 2U);
+  const auto startup = config->runtime;
+
+  config->runtime.tls_sessions_per_worker = 3;
+  EXPECT_FALSE(validate_config(*config));
+  EXPECT_FALSE(config->runtime == startup);
+  config->runtime = startup;
+  config->listeners.clear();
+  EXPECT_FALSE(validate_config(*config));
+  EXPECT_TRUE(validate_config(*config, &startup));
+  config->runtime.tls_sessions_per_worker = 65;
+  EXPECT_FALSE(validate_config(*config, &startup));
+}
+
+TEST(Config, RejectsInvalidCertificateSetsAndBindings) {
+  auto parsed = parse_config(R"(
+[[listener]]
+name = "web"
+address = "127.0.0.1:0"
+protocol = "http1"
+tls = "edge"
+)");
+  ASSERT_TRUE(parsed);
+  const auto error_contains = [](const ParsedConfig &config,
+                                 std::string_view what) {
+    const auto valid = validate_config(config);
+    ASSERT_FALSE(valid);
+    EXPECT_TRUE(valid.error().contains(what)) << valid.error();
+  };
+  error_contains(*parsed, "unknown certificate_set");
+
+  const CertificateFiles files{"cert.pem", "key.pem"};
+  auto &set = parsed->certificate_sets.emplace_back();
+  set.name = "edge";
+  error_contains(*parsed, "default requires");
+  set.fallback = files;
+  set.sni = {{"site.example", files}, {"Site.Example", files}};
+  error_contains(*parsed, "duplicate SNI");
+  set.sni.pop_back();
+  set.sni.front().name = "*.example";
+  error_contains(*parsed, "exact ASCII DNS hostname");
+  set.sni.resize(17);
+  error_contains(*parsed, "at most 16 SNI entries");
+  set.sni.clear();
+  parsed->certificate_sets.push_back(CertificateSetSpec{"edge", files, {}});
+  error_contains(*parsed, "duplicate certificate_set");
+  parsed->certificate_sets.pop_back();
+  parsed->certificate_sets.resize(33);
+  error_contains(*parsed, "at most 32 certificate sets");
+  parsed->certificate_sets.resize(1);
+  parsed->listeners.front().protocol = ProtocolKind::Echo;
+  error_contains(*parsed, "tls requires protocol http1");
 }
 
 // ---- M4.1 S0: session limits ------------------------------------------------

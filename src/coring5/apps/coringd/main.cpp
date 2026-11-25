@@ -10,6 +10,7 @@
 
 #include "coring5/runtime/Daemon.hpp"
 
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
@@ -73,7 +74,14 @@ int main(int argc, char **argv) {
   }
   std::fprintf(stderr, "coringd: %s\n", daemon.status().c_str());
 
+  auto next_ticket_check = Coring5::Clock::now();
   while (!daemon.stop_requested()) {
+    if (const auto now = Coring5::Clock::now(); now >= next_ticket_check) {
+      next_ticket_check = now + std::chrono::seconds{1};
+      if (auto rotation = daemon.rotate_tickets(); !rotation) {
+        std::fprintf(stderr, "coringd: %s\n", rotation.error().c_str());
+      }
+    }
     pollfd p{sfd, POLLIN, 0};
     if (::poll(&p, 1, 200) <= 0) {
       continue; // timeout also lets a control-socket shutdown be noticed

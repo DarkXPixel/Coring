@@ -61,7 +61,8 @@ public:
   ProxyResponder(IoContext &ctx, UpstreamId id)
       : proxy_(id), limits_(*ctx.limits), tx_(*ctx.stage), head_(*ctx.stage),
         body_(*ctx.chunks), decoder_(limits_) {}
-  void start(IoContext &, ConnCore &, Exchange &, const Http1::RequestHead &);
+  void start(IoContext &, ConnCore &, Exchange &, const Http1::RequestHead &,
+             bool tls);
   void pump(IoContext &, ConnCore &, Exchange &);
   void complete(IoContext &, ConnCore &, Exchange &, const Cqe &);
   void on_timeout(IoContext &ctx, ConnCore &core, Exchange &ex) {

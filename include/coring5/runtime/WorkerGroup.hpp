@@ -10,6 +10,7 @@
 #include "coring5/obs/AccessLog.hpp"
 #include "coring5/obs/Metrics.hpp"
 #include "coring5/runtime/Mailbox.hpp"
+#include "coring5/runtime/TlsConfig.hpp"
 #include "coring5/runtime/Worker.hpp"
 #include <expected>
 #include <memory>
@@ -42,10 +43,17 @@ public:
   [[nodiscard]] bool running() const noexcept { return running_; }
 
 private:
+  friend class ConfigManager;
+
+  // Own the control-side anchors until the workers have joined.
+  TlsGenerations tls_generations_;
+  OpenSslTicketKeys::Owner tickets_;
+  OpenSslTicketKeys::Owner retired_tickets_;
   std::vector<std::unique_ptr<Mailbox>> mailboxes_;
   std::unique_ptr<WorkerMetrics[]> metrics_;
   std::vector<std::thread> threads_;
   bool running_{false};
+  bool tls_initialized_{false};
 };
 
 } // namespace Coring5

@@ -1,0 +1,82 @@
+[runtime]
+workers = 1
+max_connections_per_worker = 512
+
+[limits]
+max_request_body_bytes = 10485760
+
+# [access_log]
+# path = "/tmp/coring5-demo/access.log"
+# rotate_bytes = 1048576
+# rotate_files = 3
+
+# [[upstream]]
+# name = "origin"
+# backends = ["127.0.0.1:18081"]
+# policy = "round_robin"
+
+[[listener]]
+name = "demo"
+address = "127.0.0.1:18080"
+protocol = "http1"
+route = "demo"
+
+[[route_set]]
+name = "demo"
+
+[[route_set.vhost]]
+default = true
+
+# [[route_set.vhost.location]]
+# path = "/"
+# match = "exact"
+# action = "redirect"
+# status = 302
+# target = "/index.html"
+
+[[route_set.vhost.location]]
+path = "/"
+#match = "prefix"
+action = "static_file"
+root = "/home/dark/code/Coring/www"
+index = "index.html"
+try_files = ["$uri", "$uri/", "/index.html"]
+
+# [[route_set.vhost.location]]
+# path = "/assets"
+# match = "prefix"
+# action = "static_file"
+# root = "/var/www/app/dist"
+
+# [[route_set.vhost.location]]
+# path = "/health"
+# match = "prefix"
+# action = "respond"
+# status = 200
+# body = "ok"
+
+# [[route_set.vhost.location]]
+# path = "/"
+# match = "exact"
+# action = "respond"
+# status = 404
+# body = "Not found"
+
+# [[route_set.vhost.location]]
+# path = "/go"
+# match = "exact"
+# action = "redirect"
+# status = 302
+# target = "/"
+
+# [[route_set.vhost.location]]
+# path = "/file.txt"
+# match = "exact"
+# action = "static_file"
+# root = "/tmp/coring5-demo/www"
+
+# [[route_set.vhost.location]]
+# path = "/api"
+# match = "prefix"
+# action = "reverse_proxy"
+# upstream = "origin"

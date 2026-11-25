@@ -1,12 +1,83 @@
 # Coring5 build and operations guide
 
-Coring5 is a Linux TCP relay and HTTP/1.1 server and reverse proxy. It also has a TCP echo listener for testing. This guide uses unprivileged loopback listeners and a private control socket.
+Coring5 is a Linux TCP relay and HTTP/1.1 server and reverse proxy with inbound
+TLS termination. It also has a TCP echo listener for testing. This guide uses
+unprivileged loopback listeners and a private control socket.
+
+## TLS status
+
+An HTTP/1 listener with a `tls` binding serves HTTPS with TLS 1.3. It selects
+HTTP/1.1 when the client offers it, accepts an absent ALPN extension, and
+rejects offers that exclude HTTP/1.1. Omit `tls` on plaintext listeners.
+TLS 1.3 session tickets support resumption across workers for the same
+listener and SNI name. Tickets expire after one hour. Keys rotate hourly
+without a config reload, with an additional hour to renew valid tickets from
+the previous key. A successful config reload invalidates existing tickets on
+all TLS listeners. Clients with invalid or expired tickets perform a full
+handshake. Early data is disabled.
+
+```toml
+[runtime]
+tls_sessions_per_worker = 16
+
+[[listener]]
+name = "web-tls"
+address = "127.0.0.1:18443"
+protocol = "http1"
+tls = "edge"
+
+[[certificate_set]]
+name = "edge"
+cert_file = "/etc/coring/default-chain.pem"
+key_file = "/etc/coring/default-key.pem"
+
+[[certificate_set.sni]]
+name = "www.example.com"
+cert_file = "/etc/coring/www-chain.pem"
+key_file = "/etc/coring/www-key.pem"
+```
+
+Each set requires a default PEM certificate chain and matching unencrypted
+private key. Put the leaf first in the chain. Optional SNI entries match exact
+DNS names without regard to ASCII case. Absent or unmatched SNI uses the
+default. Relative file paths resolve from the daemon's working directory.
+`coringd --check-config` loads every declared pair.
+
+Reload reopens the PEM files and keeps the sockets of retained listeners.
+A kept listener can change its certificate set or switch between plaintext
+and TLS for new connections. Existing connections keep the transport and
+certificate set selected at accept. The first TLS listener is published only
+after certificate and worker resource preparation succeeds. Preparation and
+config delivery each have a `reload_ack_timeout_ms` budget. Reload and
+status show `tls_generation`, with zero indicating an empty catalogue.
+[M5 TLS implementation plan](TODO.md#m5-tls-implementation-plan)
+
+Set the restart-only `[runtime] tls_sessions_per_worker` to 1–64 within the
+startup HTTP/1 pool capacity. The default is 0, which disallows TLS listeners.
+To enable TLS by reload from a configuration with no HTTP/1 listeners, size
+`[runtime.pools].http1` at startup. Each worker shares one TLS pool across its
+TLS listeners and reserves it on first enable. The provisional OpenSSL budget
+is 256 KiB per slot plus 2 MiB per TLS worker. Each slot also reserves 32 KiB
+of ciphertext output, 16 KiB each for plaintext writes and ciphertext sends,
+and at least 32 KiB of ciphertext input. The input reservation grows to fit
+`[runtime] buffer_size`. HTTPS accepts shed load when the slots or arenas
+are exhausted. Handshake and close-alert waits use
+`[limits] header_timeout_ms`. Ciphertext write stalls use
+`[limits] idle_timeout_ms`.
+
+Removing the last TLS binding on a worker starts a drain bounded by
+`[runtime] drain_timeout_ms`. Existing sessions can continue until that
+deadline, when any remaining sessions enter counted close. Their transport
+buffers stay mapped through the final completion and reap. Re-enabling TLS
+during drain reuses the pool and preserves the older sessions' deadlines.
+OpenSSL worker backing storage is reclaimed after thread teardown once all
+blocks have been freed. The allocator hooks stay installed for the process.
 
 ## Prerequisites
 
 - Linux 6.1 or newer with `io_uring_setup`, `io_uring_enter` and `io_uring_register` permitted. Check `uname -r` and, when present, `sysctl kernel.io_uring_disabled`.
 - A C++23 compiler and standard library with `std::expected`, `std::format` and C++23 ranges algorithms. Use GCC 14 or newer for the daemon and test presets. Use Clang with a recent C++ standard library, libFuzzer and the sanitizer runtimes for the fuzz targets.
-- CMake 3.30 or newer, Ninja, pkg-config, liburing development files, toml++ headers and GoogleTest development files. Python 3 runs the layering, Exchange model, CPU-selection and TCP load tools. The local examples use curl, and the optional network and HTTP throughput comparisons use iperf3 and oha.
+- CMake 3.30 or newer, Ninja, pkg-config, liburing and OpenSSL 3.0 or newer development files, toml++ headers and GoogleTest development files. Python 3 runs the layering, Exchange model, CPU-selection and TCP load tools. The local examples use curl, and the optional network and HTTP throughput comparisons use iperf3 and oha.
 - Budget file descriptors for listeners, worker internals, accepted clients, upstream/file fds and idle HTTP upstreams. Verify `ulimit -n` and the service manager's equivalent. A worker with an HTTP/1 pool can park up to 64 upstream sockets. If ring or buffer registration fails, check the log and the process's memlock limit.
 
 ## Build and test under /tmp
@@ -156,7 +227,7 @@ ctl stats
 
 The expected responses are 200 with the inline body, 302 with `Location: /`, a HEAD response, a 206 for the byte range, and the origin's body. To test conditional requests, copy `ETag` from the HEAD reply to an `If-None-Match` header or copy `Last-Modified` to `If-Modified-Since`. An unchanged file returns 304. `If-None-Match` takes precedence when both conditional headers are present. [HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.3)
 
-`coringd --config FILE [--control PATH] [--check-config]` requires a config path. `--check-config` validates TOML and configuration relationships before binding listeners, opening static roots, or opening the log sink. A successful check prints `configuration OK`. Start the daemon to verify operating-system resources and permissions. The default control socket for both binaries is `/run/coring/control.sock`. Give the daemon a writable parent directory and each instance a distinct path. The Unix socket has mode 0660. The server also checks peer credentials and accepts the daemon user or root.
+`coringd --config FILE [--control PATH] [--check-config]` requires a config path. `--check-config` validates TOML, configuration relationships and PEM material before binding listeners, opening static roots, or opening the log sink. A successful check prints `configuration OK`. Start the daemon to verify operating-system resources and permissions. The default control socket for both binaries is `/run/coring/control.sock`. Give the daemon a writable parent directory and each instance a distinct path. The Unix socket has mode 0660. The server also checks peer credentials and accepts the daemon user or root.
 
 `coringctl [--socket PATH] ping|status|stats|reload|shutdown` sends one command. `status` reports workers, generation and listener count. `stats` prints aggregated counters and gauges, including access-log and trailer metrics. `shutdown` acknowledges the stop request. Wait for the process to exit to confirm the drain and log flush have finished.
 
@@ -167,7 +238,8 @@ The expected responses are 200 with the inline body, 302 with `Location: /`, a H
 | `[runtime]` | Restart-only. Defaults are `workers=1`, unpinned workers without `cpus`, and `max_connections_per_worker=10000`. Supply at least one CPU ID per worker when pinning. `buffer_count=1024` must be a power of two in 2–32768. `buffer_size=16384` accepts 512–1048576 bytes. `ring_sq_entries=2048` and `ring_cq_entries=8192` must be powers of two with CQ at least as large as SQ. `tick_ms=50` accepts 1–1000 ms. `drain_timeout_ms=10000` and `reload_ack_timeout_ms=5000` set shutdown and reload wait budgets. |
 | Memory and pools | `runtime.relay_memory_mib=256` per worker backs L4 queues and HTTP Exchange bodies. `runtime.http1_stage_bytes=0` fixes the HTTP/1 stage budget at the startup `max_head_bytes + buffer_size`. An explicit budget must be at least that sum and at most 8 MiB. `[runtime.pools]` accepts `echo`, `l4` and `http1` reservations within the per-worker connection budget. A value of zero uses automatic sizing. The parser also reserves `http2` and `http3` pool keys for future adapters. |
 | `[limits]` | Reloadable. Defaults in ms are `idle_timeout_ms=60000`, `header_timeout_ms=10000`, `connect_timeout_ms=3000` and `keepalive_timeout_ms=60000`. The first three must be at least `tick_ms`. Size defaults are `max_head_bytes=16384`, `max_headers=100` (HTTP/1 head parser ceiling 128), `max_uri_bytes=8192`, `queue_high_watermark=262144`, `queue_low_watermark=65536`. Keep low below high and high at least `buffer_size`. The startup stage budget caps future head-limit increases. `max_requests=1000` limits HTTP requests per client connection. `max_request_body_bytes=0` and `max_requests=0` mean unlimited for their respective settings. |
-| `[[listener]]` | Unique `name`, numeric `address` (for example `[::1]:18080`), and `protocol` of `echo` (default), `l4` (alias `tcp`) or `http1`. A positive `max_connections` contributes to the per-protocol pool budget per worker unless overridden by `[runtime.pools]`. The default of zero takes a share of the remaining budget. L4 requires `upstream`. HTTP/1 uses `route` to select a route set. The `tls` field is reserved for a future milestone. |
+| `[[listener]]` | Unique `name`, numeric `address` (for example `[::1]:18080`), and `protocol` of `echo` (default), `l4` (alias `tcp`) or `http1`. A positive `max_connections` contributes to the per-protocol pool budget per worker unless overridden by `[runtime.pools]`. The default of zero takes a share of the remaining budget. L4 requires `upstream`. HTTP/1 uses `route` to select a route set and can name a certificate set with `tls`. See [TLS status](#tls-status) before binding a set. |
+| `[[certificate_set]]` | Up to 32 sets with unique, case-sensitive `name` values. Each requires `cert_file` and `key_file` for its default certificate. Up to 16 `[[certificate_set.sni]]` entries per set can name alternate certificate pairs. |
 | `[[upstream]]` | Unique `name`, 1–64 concrete numeric `backends` with nonzero ports, and `policy`. The default is `round_robin` (alias `rr`). Use `least_conn` (alias `least_connections`) for least-connections selection. `connect_timeout_ms=0` inherits the global connect timeout. Positive overrides must be at least `tick_ms`. `max_fails=3` and `eject_time_ms=10000` govern passive connect-failure ejection. Set `max_fails=0` to disable ejection. |
 | `[[route_set]]` | Unique `name`, with one or more `[[route_set.vhost]]` tables. A vhost declares `hosts` (exact names and `*.example.com`-style patterns), `default = true`, or both. Exact host wins, then longest matching wildcard suffix, then the default. Each vhost has one or more `[[route_set.vhost.location]]` entries with a canonical absolute `path`, an `action` from the table below, and `match = "prefix"` (default) or `"exact"`. Exact paths win over the longest segment prefix. Query strings are excluded from route lookup. A configured route miss returns 404. An HTTP listener without a route returns 501. |
 | `[access_log]` | Optional and restart-only. Requires `path`. `rotate_bytes` and `rotate_files` both default to zero for append-only mode. Set both to positive values for rotation. |

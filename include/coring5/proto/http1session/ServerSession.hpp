@@ -111,7 +111,7 @@ inline constexpr std::string_view kContinue100 =
 
 struct RequestOutcome {
   uint64_t bytes_in{0};  // parsed head plus consumed wire body bytes
-  uint64_t bytes_out{0}; // successful send completions delivered to the session
+  uint64_t bytes_out{0}; // plaintext accepted by the connection's transport
   uint16_t status{0};    // serialized final status, or 0 if none was built
 };
 

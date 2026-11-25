@@ -1,7 +1,13 @@
-#include "support/TestServer.hpp"
 #include "coring5/net/ListenSocket.hpp"
+#include "support/TestServer.hpp"
+#include "support/TlsTestCertificate.hpp"
+#include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <format>
+#include <future>
+#include <openssl/ssl.h>
 #include <thread>
 
 using namespace Coring5;
@@ -187,4 +193,217 @@ location = [{path="/", action="respond", body="first"}]
 
   EXPECT_NE(stack.reload(listener).find("unknown route set"), std::string::npos);
   EXPECT_EQ(stack.config->current(), current);
+}
+
+TEST(Reload, TlsEnableCommitsOnlyAfterWorkerPreparation) {
+  CORING5_REQUIRE_RING();
+  const std::string plaintext = R"(
+[runtime]
+buffer_count = 16
+tls_sessions_per_worker = 2
+
+[[listener]]
+name = "web"
+address = "127.0.0.1:0"
+protocol = "http1"
+max_connections = 8
+route = "site"
+)";
+  const std::string routes = R"(
+[[route_set]]
+name = "site"
+[[route_set.vhost]]
+default = true
+location = [{path="/", action="respond", body="serving"}]
+)";
+  Stack stack;
+  ASSERT_EQ(stack.start(plaintext + routes), "");
+  const auto original = stack.config->current();
+  const auto port = stack.port();
+  const auto request = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+  auto check_plaintext = [&] {
+    Client client(port);
+    ASSERT_TRUE(client.connected());
+    ASSERT_TRUE(client.send_all(request));
+    EXPECT_EQ(client.recv_n(12), "HTTP/1.1 200");
+  };
+
+  auto pem = [] {
+    auto control = start_tls_preparation(1, 2);
+    if (!control) {
+      ADD_FAILURE() << control.error();
+      return Coring5::testing::TestPem{};
+    }
+    return make_test_pem();
+  }();
+  ASSERT_TRUE(pem);
+  const auto path = "/proc/self/fd/" + std::to_string(fileno(pem.get()));
+  const auto https_config = [&](std::string_view file) {
+    return plaintext +
+           std::format("tls = \"edge\"\n[[certificate_set]]\nname = \"edge\"\n"
+                       "cert_file = \"{}\"\nkey_file = \"{}\"\n",
+                       file, file) +
+           routes;
+  };
+  EXPECT_FALSE(
+      stack.reload(https_config("/nonexistent/coring-reload.pem")).empty());
+  EXPECT_EQ(stack.config->current(), original);
+  check_plaintext();
+
+  // Hold the preassigned worker arena on another issuing thread during
+  // preparation to force the real worker to reject the reservation.
+  ASSERT_TRUE(start_openssl_worker(0));
+  auto denied = std::async(std::launch::async,
+                           [&] { return stack.reload(https_config(path)); });
+  const auto failure = denied.get();
+  ASSERT_TRUE(stop_openssl_worker());
+  EXPECT_TRUE(failure.contains("could not prepare TLS resources")) << failure;
+  EXPECT_EQ(stack.config->current(), original);
+  check_plaintext();
+
+  ASSERT_EQ(stack.reload(https_config(path)), "");
+  EXPECT_EQ(stack.port(), port);
+  EXPECT_EQ(stack.config->current()->listeners.front().id,
+            original->listeners.front().id);
+
+  auto control = OpenSslControlScope::acquire();
+  ASSERT_TRUE(control);
+  FdOwner fd(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+  ASSERT_TRUE(fd.valid());
+  const timeval timeout{.tv_sec = 2, .tv_usec = 0};
+  ASSERT_EQ(::setsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                         sizeof(timeout)),
+            0);
+  const auto &endpoint = original->listeners.front().endpoint;
+  ASSERT_EQ(::connect(fd.get(), endpoint.sa(), endpoint.len), 0);
+  std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context{
+      SSL_CTX_new(TLS_client_method()), SSL_CTX_free};
+  ASSERT_TRUE(context);
+  std::unique_ptr<SSL, decltype(&SSL_free)> ssl{SSL_new(context.get()),
+                                                SSL_free};
+  ASSERT_TRUE(ssl);
+  ASSERT_EQ(SSL_set_fd(ssl.get(), fd.get()), 1);
+  ASSERT_EQ(SSL_connect(ssl.get()), 1);
+
+  ASSERT_EQ(stack.reload(plaintext + routes), "");
+  check_plaintext();
+  ASSERT_GT(SSL_write(ssl.get(), request, std::strlen(request)), 0);
+  std::array<char, 256> response{};
+  const int n = SSL_read(ssl.get(), response.data(), response.size());
+  ASSERT_GT(n, 0);
+  EXPECT_TRUE(std::string_view(response.data(), n).starts_with("HTTP/1.1 200"));
+  EXPECT_EQ(stack.sum(&WorkerMetrics::stale_events), 0U);
+}
+
+TEST(Reload, TlsPolicyChangeDuringTicketRotation) {
+  CORING5_REQUIRE_RING();
+  auto pems = [] {
+    auto control = start_tls_preparation(2, 4);
+    EXPECT_TRUE(control);
+    return control ? std::array{make_test_pem(1), make_test_pem(2)}
+                   : std::array<TestPem, 2>{};
+  }();
+  ASSERT_TRUE(pems[0] && pems[1]);
+  const auto config = [](std::string_view pem) {
+    return std::string{R"(
+[runtime]
+workers = 2
+buffer_count = 16
+tls_sessions_per_worker = 4
+drain_timeout_ms = 100
+[[listener]]
+name = "web"
+address = "127.0.0.1:0"
+protocol = "http1"
+max_connections = 8
+route = "site"
+tls = "edge"
+[[route_set]]
+name = "site"
+[[route_set.vhost]]
+default = true
+location = [{path="/", action="respond", body="serving"}]
+[[certificate_set]]
+name = "edge"
+)"} + std::format("cert_file = \"{}\"\nkey_file = \"{}\"\n", pem, pem);
+  };
+  const auto path = [](const TestPem &pem) {
+    return "/proc/self/fd/" + std::to_string(fileno(pem.get()));
+  };
+  Stack stack;
+  ASSERT_EQ(stack.start(config(path(pems[0]))), "");
+  const auto before = stack.config->current();
+  const auto endpoint = before->listeners.front().endpoint;
+  auto control = OpenSslControlScope::acquire();
+  ASSERT_TRUE(control);
+  const std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context{
+      SSL_CTX_new(TLS_client_method()), SSL_CTX_free};
+  ASSERT_TRUE(context);
+  SSL_CTX_set_session_cache_mode(context.get(), SSL_SESS_CACHE_CLIENT);
+
+  using Session = std::unique_ptr<SSL_SESSION, decltype(&SSL_SESSION_free)>;
+  const auto connect = [&](SSL_SESSION *session, bool reused, long serial,
+                           Session *issued) {
+    FdOwner fd(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    ASSERT_TRUE(fd.valid());
+    const timeval timeout{.tv_sec = 1, .tv_usec = 0};
+    ASSERT_EQ(::setsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                           sizeof(timeout)),
+              0);
+    ASSERT_EQ(::connect(fd.get(), endpoint.sa(), endpoint.len), 0);
+    const std::unique_ptr<SSL, decltype(&SSL_free)> ssl{SSL_new(context.get()),
+                                                        SSL_free};
+    ASSERT_TRUE(ssl);
+    ASSERT_EQ(SSL_set_fd(ssl.get(), fd.get()), 1);
+    if (session) {
+      Session offer{SSL_SESSION_dup(session), SSL_SESSION_free};
+      ASSERT_TRUE(offer);
+      ASSERT_EQ(SSL_set_session(ssl.get(), offer.get()), 1);
+    }
+    ASSERT_EQ(SSL_connect(ssl.get()), 1);
+    EXPECT_EQ(SSL_session_reused(ssl.get()), reused);
+    const auto *peer = SSL_get0_peer_certificate(ssl.get());
+    ASSERT_NE(peer, nullptr);
+    EXPECT_EQ(ASN1_INTEGER_get(X509_get0_serialNumber(peer)), serial);
+    constexpr std::string_view request =
+        "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    ASSERT_EQ(SSL_write(ssl.get(), request.data(), request.size()),
+              request.size());
+    std::array<char, 256> response{};
+    int n;
+    do {
+      n = SSL_read(ssl.get(), response.data(), response.size());
+    } while (n < 0 && errno == EINTR &&
+             SSL_get_error(ssl.get(), n) == SSL_ERROR_WANT_READ);
+    ASSERT_GT(n, 0);
+    EXPECT_TRUE(
+        std::string_view(response.data(), n).starts_with("HTTP/1.1 200"));
+    if (issued) {
+      issued->reset(SSL_get1_session(ssl.get()));
+      ASSERT_TRUE(*issued);
+      EXPECT_EQ(SSL_SESSION_has_ticket(issued->get()), 1);
+    }
+    SSL_set_shutdown(ssl.get(), SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN);
+  };
+
+  Session first{nullptr, SSL_SESSION_free};
+  ASSERT_NO_FATAL_FAILURE(connect(nullptr, false, 1, &first));
+  EXPECT_FALSE(
+      stack.reload(config("/nonexistent/coring-ticket-test.pem")).empty());
+  ASSERT_NO_FATAL_FAILURE(connect(first.get(), true, 1, nullptr));
+
+  // Post the next ticket ring without waiting for its ack, then apply the
+  // certificate change while the original key is still in the overlap.
+  auto rotation = stack.config->rotate_tickets(Clock::now() + 1h);
+  ASSERT_TRUE(rotation);
+  ASSERT_TRUE(*rotation);
+  EXPECT_EQ(stack.config->current(), before);
+  ASSERT_EQ(stack.reload(config(path(pems[1]))), "");
+  EXPECT_EQ(stack.config->current()->listeners.front().id,
+            before->listeners.front().id);
+  ASSERT_EQ(stack.port(), endpoint.port());
+  Session replacement{nullptr, SSL_SESSION_free};
+  ASSERT_NO_FATAL_FAILURE(connect(first.get(), false, 2, &replacement));
+  ASSERT_NO_FATAL_FAILURE(connect(replacement.get(), true, 2, nullptr));
+  EXPECT_EQ(stack.sum(&WorkerMetrics::stale_events), 0U);
 }

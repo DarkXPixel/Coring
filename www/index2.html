@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#111827" />
+    <title>Пространство идей</title>
+    <style>
+      :root {
+        --bg: #0b1020;
+        --text: #f7f7fb;
+        --muted: #a8afc3;
+        --accent: #a78bfa;
+        --accent2: #67e8d5;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html {
+        scroll-behavior: smooth;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        color: var(--text);
+        font-family:
+          Inter,
+          ui-sans-serif,
+          system-ui,
+          -apple-system,
+          BlinkMacSystemFont,
+          "Segoe UI",
+          sans-serif;
+        background:
+          radial-gradient(
+            ellipse at 15% 10%,
+            rgba(124, 58, 237, 0.25),
+            transparent 38%
+          ),
+          radial-gradient(
+            ellipse at 85% 35%,
+            rgba(45, 212, 191, 0.14),
+            transparent 34%
+          ),
+          var(--bg);
+      }
+      a {
+        color: inherit;
+        text-decoration: none;
+      }
+      .wrap {
+        width: min(1100px, calc(100% - 40px));
+        margin: 0 auto;
+      }
+      header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        padding: 28px 0;
+      }
+      .logo {
+        font-weight: 800;
+        letter-spacing: -0.04em;
+        font-size: 1.15rem;
+      }
+      .logo span {
+        color: var(--accent2);
+      }
+      nav {
+        display: flex;
+        gap: 28px;
+        color: var(--muted);
+        font-size: 0.92rem;
+      }
+      nav a:hover {
+        color: white;
+      }
+      .hero {
+        padding: 100px 0 90px;
+        text-align: center;
+      }
+      .eyebrow {
+        display: inline-flex;
+        align-items: center;
+        gap: 9px;
+        padding: 8px 13px;
+        border: 1px solid rgba(255, 255, 255, 0.13);
+        border-radius: 999px;
+        color: #d8d2f4;
+        background: rgba(255, 255, 255, 0.045);
+        font-size: 0.82rem;
+      }
+      .dot {
+        width: 7px;
+        height: 7px;
+        background: var(--accent2);
+        border-radius: 50%;
+        box-shadow: 0 0 14px var(--accent2);
+      }
+      h1 {
+        max-width: 850px;
+        margin: 26px auto 18px;
+        font-size: clamp(2.8rem, 8vw, 5.8rem);
+        line-height: 0.99;
+        letter-spacing: -0.075em;
+      }
+      h1 span {
+        background: linear-gradient(100deg, #c4b5fd, #67e8d5);
+        -webkit-background-clip: text;
+        background-clip: text;
+        color: transparent;
+      }
+      .lead {
+        max-width: 580px;
+        margin: 0 auto;
+        color: var(--muted);
+        font-size: 1.08rem;
+        line-height: 1.75;
+      }
+      .actions {
+        display: flex;
+        justify-content: center;
+        gap: 13px;
+        flex-wrap: wrap;
+        margin-top: 32px;
+      }
+      .btn {
+        padding: 13px 20px;
+        border-radius: 13px;
+        font-weight: 700;
+        font-size: 0.94rem;
+        transition:
+          transform 0.2s,
+          box-shadow 0.2s;
+      }
+      .btn:hover {
+        transform: translateY(-3px);
+      }
+      .primary {
+        color: #111827;
+        background: linear-gradient(110deg, #c4b5fd, #67e8d5);
+        box-shadow: 0 10px 35px rgba(103, 232, 213, 0.15);
+      }
+      .secondary {
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        background: rgba(255, 255, 255, 0.05);
+      }
+      .section {
+        padding: 38px 0 100px;
+      }
+      .section-title {
+        text-align: center;
+        margin-bottom: 34px;
+      }
+      .section-title h2 {
+        font-size: clamp(1.8rem, 4vw, 2.5rem);
+        letter-spacing: -0.05em;
+        margin: 0 0 10px;
+      }
+      .section-title p {
+        margin: 0;
+        color: var(--muted);
+      }
+      .cards {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 18px;
+      }
+      .card {
+        min-height: 220px;
+        padding: 25px;
+        border-radius: 22px;
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        background: rgba(255, 255, 255, 0.055);
+        backdrop-filter: blur(12px);
+        transition:
+          transform 0.25s,
+          border-color 0.25s;
+      }
+      .card:hover {
+        transform: translateY(-6px);
+        border-color: rgba(167, 139, 250, 0.55);
+      }
+      .icon {
+        display: grid;
+        place-items: center;
+        width: 44px;
+        height: 44px;
+        border-radius: 14px;
+        background: rgba(167, 139, 250, 0.15);
+        font-size: 1.3rem;
+        margin-bottom: 22px;
+      }
+      .card:nth-child(2) .icon {
+        background: rgba(103, 232, 213, 0.13);
+      }
+      .card:nth-child(3) .icon {
+        background: rgba(251, 191, 36, 0.13);
+      }
+      .card h3 {
+        margin: 0 0 9px;
+        font-size: 1.12rem;
+      }
+      .card p {
+        color: var(--muted);
+        line-height: 1.65;
+        margin: 0;
+        font-size: 0.94rem;
+      }
+      .cta {
+        text-align: center;
+        padding: 45px 25px;
+        margin-bottom: 75px;
+        border-radius: 26px;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        background: linear-gradient(
+          120deg,
+          rgba(167, 139, 250, 0.13),
+          rgba(103, 232, 213, 0.08)
+        );
+      }
+      .cta h2 {
+        margin: 0 0 12px;
+        font-size: clamp(1.7rem, 4vw, 2.4rem);
+        letter-spacing: -0.05em;
+      }
+      .cta p {
+        color: var(--muted);
+        margin: 0 0 24px;
+      }
+      footer {
+        border-top: 1px solid rgba(255, 255, 255, 0.09);
+        padding: 25px 0 32px;
+        color: #818aa2;
+        font-size: 0.85rem;
+        display: flex;
+        justify-content: space-between;
+        gap: 15px;
+      }
+      @media (max-width: 700px) {
+        nav {
+          gap: 14px;
+          font-size: 0.82rem;
+        }
+        .hero {
+          padding: 75px 0 65px;
+        }
+        .cards {
+          grid-template-columns: 1fr;
+        }
+        .card {
+          min-height: 0;
+        }
+        footer {
+          flex-direction: column;
+        }
+      }
+      @media (max-width: 420px) {
+        nav a:nth-child(2) {
+          display: none;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <a class="logo" href="#">пространство<span>.</span></a>
+        <nav aria-label="Главная навигация">
+          <a href="#about">О проекте</a>
+          <a href="#features">Возможности</a>
+          <a href="#contact">Контакт</a>
+        </nav>
+      </header>
+
+      <main>
+        <section class="hero" id="about">
+          <div class="eyebrow">
+            <span class="dot"></span> Место для новых идей
+          </div>
+          <h1>Создавай что-то <span>прекрасное.</span></h1>
+          <p class="lead">
+            Небольшое пространство для больших мыслей. Начни с идеи, добавь
+            немного смелости — и посмотри, что получится.
+          </p>
+          <div class="actions">
+            <a class="btn primary" href="#features">Исследовать</a>
+            <a class="btn secondary" href="#contact">Узнать больше ↗</a>
+          </div>
+        </section>
+
+        <section class="section" id="features">
+          <div class="section-title">
+            <h2>Всё начинается с малого</h2>
+            <p>Три простых принципа, которые помогают двигаться вперёд.</p>
+          </div>
+          <div class="cards">
+            <article class="card">
+              <div class="icon">✦</div>
+              <h3>Придумывай</h3>
+              <p>
+                Записывай идеи, экспериментируй и не бойся смотреть на привычные
+                вещи по-новому.
+              </p>
+            </article>
+            <article class="card">
+              <div class="icon">⌁</div>
+              <h3>Создавай</h3>
+              <p>
+                Превращай мысли в реальные проекты — шаг за шагом, в своём
+                собственном ритме.
+              </p>
+            </article>
+            <article class="card">
+              <div class="icon">☼</div>
+              <h3>Развивайся</h3>
+              <p>
+                Учись на опыте, замечай прогресс и каждый день открывай для себя
+                что-то новое.
+              </p>
+            </article>
+          </div>
+        </section>
+
+        <section class="cta" id="contact">
+          <h2>Готов начать?</h2>
+          <p>Твоя следующая классная идея может начаться прямо сейчас.</p>
+          <a class="btn primary" href="mailto:hello@example.com"
+            >Написать нам ↗</a
+          >
+        </section>
+      </main>
+
+      <footer>
+        <span>© 2026 Пространство идей</span>
+        <span>Сделано с вдохновением ✨</span>
+      </footer>
+    </div>
+  </body>
+</html>

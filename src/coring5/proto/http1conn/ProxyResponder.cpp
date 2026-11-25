@@ -61,13 +61,13 @@ bool websocket_upgrade(const Http1::RequestHead &h) {
 }
 
 Result<size_t> request_head(std::span<char> buf, const Http1::RequestHead &h,
-                            int fd, bool reusable, bool upgrade,
+                            int fd, bool tls, bool reusable, bool upgrade,
                             bool trailers) {
   char addr[INET6_ADDRSTRLEN];
   std::array<ProxyHeader, Http1::kMaxHeadersHard> input;
   std::array<ProxyHeader, Http1::kMaxHeadersHard + 3> output;
   const auto filtered = ReverseProxy::request_headers(
-      headers(h, input), {peer_address(fd, addr), h.host}, output);
+      headers(h, input), {peer_address(fd, addr), h.host, tls}, output);
   if (!filtered) {
     return std::unexpected(filtered.error());
   }
@@ -106,7 +106,7 @@ Result<size_t> request_head(std::span<char> buf, const Http1::RequestHead &h,
 } // namespace
 
 void ProxyResponder::start(IoContext &ctx, ConnCore &core, Exchange &ex,
-                           const Http1::RequestHead &h) {
+                           const Http1::RequestHead &h, bool tls) {
   if (!ctx.upstreams || tx_.bytes().empty() || head_.bytes().empty() ||
       body_.bytes().empty()) {
     (void)ex.respond_synthetic(503);
@@ -123,8 +123,8 @@ void ProxyResponder::start(IoContext &ctx, ConnCore &core, Exchange &ex,
   reuse_allowed_ = !upgrade_ && h.minor_version == 1 && ctx.idle_upstreams &&
                    limits_.keepalive_timeout > Millis::zero();
   forward_trailers_ = !upgrade_ && ex.request_meta().client_accepts_trailers;
-  auto size = request_head(tx_.bytes(), h, core.fd(), reuse_allowed_, upgrade_,
-                           forward_trailers_);
+  auto size = request_head(tx_.bytes(), h, core.fd(), tls, reuse_allowed_,
+                           upgrade_, forward_trailers_);
   if (!size || !proxy_.start(ex, {}, h.method)) {
     (void)ex.respond_synthetic(
         !size ? (size.error().code == Errc::TooLarge ? 431 : 400) : 501);

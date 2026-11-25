@@ -7,6 +7,7 @@
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBURING REQUIRED IMPORTED_TARGET liburing)
 find_package(Threads REQUIRED)
+find_package(OpenSSL 3.0 REQUIRED COMPONENTS SSL Crypto)
 
 set(CORING5_INCLUDE_DIR ${PROJECT_SOURCE_DIR}/include)
 
@@ -40,7 +41,8 @@ coring5_module(base SOURCES base/Endpoint.cpp)
 coring5_module(mem  SOURCES mem/Region.cpp mem/ChunkPool.cpp mem/ChunkQueue.cpp DEPS base)
 
 # ---- no kernel ring needed (testable anywhere) --------------------------------
-coring5_module(config SOURCES config/Loader.cpp config/Diff.cpp config/Routes.cpp config/RouteLoader.cpp DEPS base)
+coring5_module(config SOURCES config/Loader.cpp config/Diff.cpp config/Routes.cpp
+                    config/RouteLoader.cpp config/CertificateLoader.cpp DEPS base)
 find_package(tomlplusplus QUIET)
 if(tomlplusplus_FOUND)
   target_link_libraries(coring5_config PUBLIC tomlplusplus::tomlplusplus)
@@ -55,13 +57,20 @@ coring5_module(http SOURCES http/BodyStream.cpp http/Exchange.cpp
                     http/ReverseProxy.cpp
                     DEPS base mem config)
 
+coring5_module(tls SOURCES tls/OpenSsl.cpp tls/OpenSslAllocator.cpp
+                    tls/TlsBuffers.cpp tls/TlsSession.cpp DEPS base)
+target_link_libraries(coring5_tls PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+
 # ---- io_uring layer ------------------------------------------------------------
 coring5_module(io
   SOURCES io/Ring.cpp io/BufferRing.cpp io/TimerWheel.cpp io/ConnCore.cpp
   DEPS base mem config obs
   SYSTEM_DEPS PkgConfig::LIBURING)
 coring5_module(upstream SOURCES upstream/UpstreamPool.cpp DEPS base config)
-coring5_module(net SOURCES net/IdleUpstreams.cpp net/ListenSocket.cpp net/UpstreamDialer.cpp DEPS base io upstream)
+coring5_module(net
+  SOURCES net/IdleUpstreams.cpp net/ListenSocket.cpp net/UpstreamDialer.cpp
+          net/TlsTransport.cpp
+  DEPS base io mem tls upstream)
 
 # ---- protocols (sans-IO where possible) ---------------------------------------
 coring5_module(proto_http1 SOURCES proto/http1/Parser.cpp proto/http1/ChunkedDecoder.cpp proto/http1/ResponseWriter.cpp DEPS base config)
@@ -80,15 +89,13 @@ coring5_module(proto_http1conn
 coring5_module(proto_http2 SOURCES proto/http2/Http2Conn.cpp DEPS io)
 coring5_module(proto_http3 SOURCES proto/http3/Http3Conn.cpp DEPS io)
 
-coring5_module(tls)         # interface-only until M5
-
 # ---- runtime + control --------------------------------------------------------
 coring5_module(control SOURCES control/ControlServer.cpp SYSTEM_DEPS Threads::Threads)
 coring5_module(runtime
   SOURCES
     runtime/Mailbox.cpp runtime/Worker.cpp runtime/WorkerGroup.cpp
-    runtime/ConfigManager.cpp runtime/Daemon.cpp
-  DEPS handlers io net upstream http proto_l4 proto_http1conn proto_http2 proto_http3 control config obs
+    runtime/ConfigManager.cpp runtime/Daemon.cpp runtime/TlsConfig.cpp
+  DEPS handlers io net upstream http proto_l4 proto_http1conn proto_http2 proto_http3 control config obs tls
   SYSTEM_DEPS Threads::Threads)
 
 # ---- applications ----------------------------------------------------------------

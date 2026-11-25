@@ -54,6 +54,7 @@ coring5_add_test(coring5_unit_server_session SOURCES unit/server_session_test.cp
 set(CORING5_SRC ${PROJECT_SOURCE_DIR}/src/coring5)
 set(CORING5_FAKE_HTTP_SOURCES
   ${CORING5_SRC}/net/IdleUpstreams.cpp ${CORING5_SRC}/net/UpstreamDialer.cpp ${CORING5_SRC}/handlers/StaticFileRoot.cpp
+  ${CORING5_SRC}/net/TlsTransport.cpp
   ${CORING5_SRC}/proto/http1conn/FileResponder.cpp ${CORING5_SRC}/proto/http1conn/ProxyResponder.cpp
   ${CORING5_SRC}/proto/http1conn/Http1Conn.cpp)
 set(CORING5_FAKE_RING_IO_SOURCES
@@ -61,12 +62,17 @@ set(CORING5_FAKE_RING_IO_SOURCES
   ${PROJECT_SOURCE_DIR}/src/coring5/io/TimerWheel.cpp)
 coring5_add_test(coring5_unit_http1_conn
   SOURCES unit/http1_conn_test.cpp unit/http1_adapters_test.cpp ${CORING5_FAKE_HTTP_SOURCES} ${CORING5_FAKE_RING_IO_SOURCES}
-  LIBS coring5_upstream coring5_http coring5_proto_http1 coring5_proto_http1session coring5_mem coring5_obs coring5_config coring5_base
+  LIBS coring5_upstream coring5_http coring5_proto_http1 coring5_proto_http1session coring5_mem coring5_obs coring5_config coring5_base coring5_tls
   DEFINES CORING5_FAKE_RING)
 coring5_add_test(coring5_unit_http1_conn_fake
   SOURCES unit/http1_conn_fake_test.cpp ${CORING5_FAKE_HTTP_SOURCES} ${CORING5_FAKE_RING_IO_SOURCES}
-  LIBS coring5_upstream coring5_http coring5_proto_http1 coring5_proto_http1session coring5_mem coring5_obs coring5_config coring5_base
+  LIBS coring5_upstream coring5_http coring5_proto_http1 coring5_proto_http1session coring5_mem coring5_obs coring5_config coring5_base coring5_tls
   DEFINES CORING5_FAKE_RING)
+
+find_package(OpenSSL 3.0 REQUIRED COMPONENTS SSL Crypto)
+coring5_add_test(coring5_unit_tls_ticket
+  SOURCES unit/tls_ticket_test.cpp LIBS coring5_tls OpenSSL::SSL Threads::Threads)
+coring5_enable_warnings(coring5_unit_tls_ticket)
 
 # Build the whole worker dispatch path against the same IoContext as the test.
 coring5_add_test(coring5_unit_worker_fake
@@ -75,7 +81,7 @@ coring5_add_test(coring5_unit_worker_fake
     ${CORING5_FAKE_HTTP_SOURCES}
     ${CORING5_SRC}/proto/l4/EchoConn.cpp ${CORING5_SRC}/proto/l4/L4Conn.cpp
     ${CORING5_SRC}/proto/http2/Http2Conn.cpp ${CORING5_SRC}/proto/http3/Http3Conn.cpp
-  LIBS coring5_proto_http1session coring5_upstream coring5_obs Threads::Threads
+  LIBS coring5_proto_http1session coring5_upstream coring5_obs coring5_tls OpenSSL::SSL Threads::Threads
   DEFINES CORING5_FAKE_RING)
 coring5_enable_warnings(coring5_unit_worker_fake)
 
@@ -83,7 +89,7 @@ coring5_enable_warnings(coring5_unit_worker_fake)
 coring5_add_test(coring5_it_echo NEEDS_RING
   SOURCES integration/echo_test.cpp LIBS coring5_runtime)
 coring5_add_test(coring5_it_reload NEEDS_RING
-  SOURCES integration/reload_test.cpp LIBS coring5_runtime)
+  SOURCES integration/reload_test.cpp LIBS coring5_runtime OpenSSL::SSL)
 coring5_add_test(coring5_it_http1_handlers NEEDS_RING
   SOURCES integration/http1_handlers_test.cpp LIBS coring5_runtime)
 coring5_add_test(coring5_it_l4 NEEDS_RING

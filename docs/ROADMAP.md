@@ -17,19 +17,19 @@ per idle connection.
 
 ```
 M0 Triage            ██████████  done (as the Coring5 skeleton; see §4)
-M1 I/O core          ████████░░  Ring, BufferRing, HandlePool, TimerWheel, Connection, Echo: done.
-                                 Missing: FakeRing + randomized lifecycle tests
-M2 Runtime           ███████░░░  WorkerGroup, Mailbox, signalfd, drain, metrics: done.
-                                 Missing: event-driven control server, access-log writer
-M3 L4 proxy          █████████░  done except the optional splice strategy (benchmark-gated)
-M4 HTTP/1.1          ██░░░░░░░░  strict head parser + fuzz target only
-M5 TLS               ░░░░░░░░░░
-M6 Config manager    ██████░░░░  listeners/limits reload done; routes/certs/upstreams pending
+M1 I/O core          ██████████  done, including FakeRing and seeded lifecycle tests
+M2 Runtime           ██████████  done, including event-driven control and access-log writer
+M3 L4 proxy          █████████░  implemented; physical-link acceptance and optional splice deferred
+M4 HTTP/1.1          ██████████  implemented and accepted; current-harness one-hour fuzz refresh deferred
+M5 TLS               ░░░░░░░░░░  scoped below; implementation pending
+M6 Config manager    ██████░░░░  listener/limit and route/upstream reload implemented; see M5 and M6 gates
 M7 Hardening         █░░░░░░░░░  systemd unit, parser strictness; limits per IP etc. pending
 M8 HTTP/2            ░░░░░░░░░░
 M9 UDP relay         ░░░░░░░░░░
 M10 HTTP/3           ░░░░░░░░░░
 ```
+
+See the [M0–M4 closeout and deferrals](../TODO.md) for recorded acceptance evidence.
 
 ## 3. Milestones
 
@@ -83,45 +83,60 @@ only). Covered by `tests/coring5/integration/l4_test.cpp`
 (relay integrity, 8 MiB with tiny watermarks, half-close, upstream close,
 refuse/retry/ejection/panic, connect timeout, reset, churn, slow reader bounded
 by chunk high-water mark, idle timeout, drain, reload) and `unit/relay_test.cpp`.
-**Not done:** the optional `splice` strategy; the 1M-connection churn and iperf3
-runs (no benchmark has been run, see BENCHMARKING.md).
+One-million-connection churn and loopback iperf3 measurements are recorded in
+the [closeout record](../TODO.md#audit-verification-2026-11-23). Physical-link
+acceptance and optional `splice` are deferred.
 
 ### M4 — HTTP/1.1 (5–6 wk)
-**First task:** accept or revise the draft [ADR 0010](adr/0010-m4-exchange-layer-sessions-tls-static.md)
-(protocol-neutral Exchange layer, upstream session lifecycles, sans-IO TLS
-`Transport`, static files as a response producer). It proposes the step order
-M4.0–M4.5 and what is deliberately left open. ADR 0009 does not cover these.
-The M4.1 detail (Exchange state machine, BodyStream credit rules, trailers) is
-specified, design only, in [EXCHANGE.md](EXCHANGE.md); its protocol is checked
-by the exhaustive model `tools/exchange_model.py`.
+[ADR 0010](adr/0010-m4-exchange-layer-sessions-tls-static.md) was accepted.
+[EXCHANGE.md](EXCHANGE.md) specifies the Exchange state machine, BodyStream
+credit rules and trailers. The design model is `tools/exchange_model.py`.
 
 Body framing (Content-Length, chunked decoder as a state machine, trailers),
 response serializer, server session (pipelining policy, keep-alive,
-`Expect: 100-continue`), router integration (move `routing/` here and fold it
-into `ConfigSnapshot`), handlers: `Respond`/`Redirect`/`StaticFile`/
+`Expect: 100-continue`), router integration through `config/Routes` and
+`ConfigSnapshot`, handlers: `Respond`/`Redirect`/`StaticFile`/
 `ReverseProxy` (hop-by-hop stripping, `X-Forwarded-*`, chunked, Upgrade/WebSocket,
 upstream keep-alive reuse with liveness probe, retries only for idempotent
-methods **and** only before any byte was sent). Static files: fd + `statx`
-cache, `splice` or `read`+`send`, `Range`, `ETag`/`If-Modified-Since`, mandatory
-path-escape tests.
+methods **and** only before any byte was sent). Static files use per-open
+`statx`, bounded reads, `Range`, `ETag`/`If-Modified-Since`, and path-escape
+tests.
 Acceptance: parser fuzz clean for 1 h; the request-smuggling corpus is rejected;
 first benchmark vs nginx recorded.
 
 ### M5 — TLS (3 wk)
 
-OpenSSL memory-BIO adapter, ALPN, SNI from the snapshot catalogue, session
-tickets with rotating shared keys, optional kTLS. Measure handshake cost on the
-loop (loop-stall histogram) before deciding on a helper thread.
-Acceptance: `testssl.sh` clean; handshakes/s recorded; reload swaps certificates
-with zero failed handshakes.
+The planning baseline is inbound HTTP/1 TLS termination on named listener
+certificate sets. The current build has a `TlsSession` stub and reads
+`listener.tls`; accepts and HTTP I/O still use plaintext. Confirm ingress scope,
+deployment policy, and OpenSSL feasibility against I7 before implementing.
+
+1. Build a bounded sans-I/O OpenSSL memory-BIO adapter.
+2. Prepare certificate contexts and the immutable SNI catalogue on the control
+   thread. Apply ALPN for HTTP/1.1 and reload certificate generations on kept
+   listeners, preserving active TLS sessions. Include TLS-specific validation
+   in `--check-config`.
+3. Add the counted transport that feeds the existing HTTP/1 session and Exchange
+   path.
+4. Add session tickets with shared rotating keys and verify resumption across
+   workers, overlap and retirement. Keep worker state and queued bytes bounded.
+5. Close with an HTTPS demo, automated lifecycle and reload checks, clean
+   `testssl.sh` results against the agreed policy, full/resumed handshakes per
+   second and loop-stall measurements. Certificate replacement under handshake
+   load must produce zero failed handshakes. Bad material must leave the old
+   generation serving.
+
+Measure handshake cost inline before deciding on a helper thread. kTLS remains
+optional. The open decisions and detailed acceptance checklist are in
+[TODO.md](../TODO.md#m5-tls-implementation-plan).
 
 ### M6 — Config manager (finish) (3 wk)
 
-Done: schema, validator, diff, publish/ack/retire, listener add/remove,
-`coringctl reload`. **Remaining:** route sets, certificates and upstream
-catalogues inside the snapshot (see CONFIG_AND_RELOAD §5); drain deadlines for
-removed listeners' connections; `--check-config` extended to cross-reference
-checks (listener → route → upstream → tls). **T1 reached here.**
+Listener/limit changes, route sets and upstreams already use the reload path.
+M5 owns the TLS certificate catalogue, TLS-specific checks and certificate
+rotation under handshake load. M6 owns the integrated reload acceptance across
+listeners, routes, upstreams and certificates, remaining cross-reference checks,
+and drain deadlines for connections on removed listeners. **T1 reached here.**
 Acceptance: reload loop under 70% of saturation — 0 failed requests, 0 resets;
 bad config rejected with the old one serving.
 
@@ -175,7 +190,7 @@ steering. Acceptance: a QUIC interop-runner subset passes.
 
 ## 6. Known gaps in the current skeleton (be honest)
 
-- The control server is blocking, single-client.
+- TLS is pending M5.
 - `Worker::run` calls `std::terminate()` on an unrecoverable `io_uring_enter`
   error (supervisor restarts). Intentional but worth revisiting for graceful
   fail-over.
@@ -184,4 +199,5 @@ steering. Acceptance: a QUIC interop-runner subset passes.
 - The `Listener` slot pool is a fixed 1024 per worker.
 - `ConfigManager::apply` waits for acks while holding its mutex (serialises
   reloads by design, but a stalled worker blocks the next reload until timeout).
-- No benchmark has been run; no performance claims are made.
+- The M3 relay measurements are loopback results. Physical-link acceptance is
+  deferred. See [the closeout record](../TODO.md#audit-verification-2026-11-23).

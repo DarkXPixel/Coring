@@ -18,7 +18,7 @@ namespace Coring5 {
 struct DaemonOptions {
   std::string config_path;
   std::string control_socket{"/run/coring/control.sock"};
-  bool check_only{false}; // --check-config: parse+validate then exit
+  bool check_only{false}; // --check-config: validate config and PEM material
 };
 
 class Daemon {
@@ -28,6 +28,7 @@ public:
   [[nodiscard]] std::expected<void, std::string> start();
   // SIGHUP / `coringctl reload`.
   [[nodiscard]] std::string reload();
+  [[nodiscard]] std::expected<bool, std::string> rotate_tickets();
   [[nodiscard]] std::string stats() const;
   [[nodiscard]] std::string status() const;
   void request_stop() noexcept { stop_requested_.store(true); }

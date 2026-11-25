@@ -1,11 +1,13 @@
 #include "coring5/runtime/Worker.hpp"
 #include "coring5/http/Handlers.hpp"
 #include "coring5/runtime/ExchangeDelivery.hpp"
+#include "coring5/runtime/TlsConfig.hpp"
 
 #include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <format>
+#include <new>
 #include <pthread.h>
 #include <sched.h>
 
@@ -62,6 +64,12 @@ BasicWorker<RingT, BufferRingT>::~BasicWorker() {
   timers_.reset();
   buffers_.reset();
   ring_.reset();
+  // All TLS leases have returned. Keep their wire buffers mapped through
+  // ring teardown, including the worker's forced-stop fallback.
+  if (tls_) {
+    tls_.reset();
+    (void)stop_openssl_worker();
+  }
 }
 
 template <class RingT, class BufferRingT>
@@ -205,10 +213,9 @@ void BasicWorker<RingT, BufferRingT>::run() {
 
 template <class RingT, class BufferRingT>
 void BasicWorker<RingT, BufferRingT>::run_once() {
-  // Ready exchanges mean there is work that no CQE will announce: never
-  // sleep in the kernel then (submit without waiting).
-  auto r = exchanges_->has_ready() ? ring_->submit_nowait()
-                                   : ring_->submit_and_wait(1);
+  // Neither exchange nor TLS continuations need another CQE to run.
+  const bool ready = exchanges_->has_ready() || (tls_ && tls_->has_ready());
+  auto r = ready ? ring_->submit_nowait() : ring_->submit_and_wait(1);
   if (!r) {
     const int err = r.error().sys;
     if (err != EINTR && err != EBUSY && err != EAGAIN) {
@@ -235,6 +242,17 @@ void BasicWorker<RingT, BufferRingT>::run_once() {
   });
 
   drain_exchanges(); // before reap_closed(): may close connections
+  if (tls_) {
+    tls_->expire_retired(ctx_->now, [this](ConnRef owner) {
+      connections_->expire_tls(*ctx_, owner);
+    });
+    tickets_.now = Clock::now();
+    tls_->drain([this](ConnRef owner) {
+      if (!connections_->on_tls(*ctx_, owner)) {
+        inc(init_.metrics->stale_events);
+      }
+    });
+  }
 
   if (!tick_armed_) {
     arm_tick();
@@ -243,6 +261,7 @@ void BasicWorker<RingT, BufferRingT>::run_once() {
     arm_mailbox();
   }
   reap_closed();
+  retire_tls_if_idle();
   buffers_->publish(); // one tail store per iteration
   check_shutdown_progress();
 
@@ -321,10 +340,16 @@ void BasicWorker<RingT, BufferRingT>::on_accept(const Cqe &cqe) {
       const PoolId pool = pool_for(spec->protocol);
       const auto p = pool_index(pool);
       inc(init_.metrics->pool_accepts[p]);
-      // Static dispatch inside ConnPools: no virtual call, no per-type branch
-      // here. A full pool (or one sized 0) sheds load: the fd closes (I7).
+      bool accepted = false;
       ctx_->accepted = AcceptInfo{spec->id, spec->upstream_id};
-      if (!connections_->spawn(pool, *ctx_, fd)) {
+      if (spec->tls.empty()) {
+        accepted = connections_->spawn(pool, *ctx_, fd);
+      } else if (pool == PoolId::Http1 && slot->certificates && tls_enabled_ &&
+                 tls_) {
+        accepted =
+            connections_->spawn_https(*ctx_, fd, *tls_, slot->certificates);
+      }
+      if (!accepted) {
         inc(init_.metrics->conns_rejected);
         inc(init_.metrics->pool_rejected[p]);
       }
@@ -366,6 +391,11 @@ void BasicWorker<RingT, BufferRingT>::on_mailbox(const Cqe &cqe) {
         apply(*a);
       } else if (auto *s = std::get_if<Shutdown>(&m)) {
         begin_shutdown(*s);
+      } else if (const auto *tickets = std::get_if<ApplyTickets>(&m)) {
+        tickets_.keys = tickets->keys;
+        tickets->ack->complete(phase_ == Phase::Running);
+      } else {
+        prepare_tls(std::get<PrepareTls>(m));
       }
     }
     inbox_.clear();
@@ -379,6 +409,9 @@ void BasicWorker<RingT, BufferRingT>::on_mailbox(const Cqe &cqe) {
 template <class RingT, class BufferRingT>
 void BasicWorker<RingT, BufferRingT>::on_tick() {
   tick_armed_ = false;
+  if (openssl_retired_) {
+    openssl_retired_ = !reclaim_openssl_worker(init_.id.value);
+  }
   if (ctx_->idle_upstreams) {
     idle_upstreams_.expire(*upstreams_, ctx_->now);
   }
@@ -395,9 +428,56 @@ void BasicWorker<RingT, BufferRingT>::on_tick() {
 // ----------------------------------------------------------------- control
 
 template <class RingT, class BufferRingT>
+void BasicWorker<RingT, BufferRingT>::prepare_tls(const PrepareTls &msg) {
+  auto reservation = msg.reservation.lock();
+  if (!reservation) {
+    return;
+  }
+  bool ok = phase_ == Phase::Running;
+  if (ok && !tls_) {
+    static_assert(RuntimeConfig::kMaxTlsSessions ==
+                  TlsTransportPool::kMaxSlots);
+    auto pool =
+        std::unique_ptr<TlsTransportPool>(new (std::nothrow) TlsTransportPool);
+    ok = pool && pool->init(init_.runtime.tls_sessions_per_worker,
+                            buffers_->buf_size(), &tickets_)
+                     .has_value();
+    if (ok) {
+      ok = start_openssl_worker(init_.id.value).has_value();
+      openssl_retired_ = !ok;
+      if (ok) {
+        tls_ = std::move(pool);
+      }
+    }
+  }
+  if (ok) {
+    tls_reservation_ = reservation;
+  }
+  reservation->complete(ok);
+}
+
+template <class RingT, class BufferRingT>
+void BasicWorker<RingT, BufferRingT>::retire_tls_if_idle() {
+  if (tls_ && !tls_enabled_ && tls_->live() == 0 &&
+      tls_reservation_.expired()) {
+    tls_.reset();
+    auto stopped = stop_openssl_worker();
+    openssl_retired_ = !stopped || !*stopped;
+  }
+}
+
+template <class RingT, class BufferRingT>
 void BasicWorker<RingT, BufferRingT>::apply(ApplyConfig &msg) {
   bool ok = (phase_ == Phase::Running);
   if (ok) {
+    const bool enabled = std::ranges::any_of(
+        msg.snapshot->listeners,
+        [](const ListenerSpec &spec) { return !spec.tls.empty(); });
+    if (tls_enabled_ && !enabled) {
+      tls_->retire(ctx_->now + init_.runtime.drain_timeout);
+    }
+    tls_enabled_ = enabled && tls_ != nullptr;
+    tickets_.keys = msg.tickets;
     snapshot_ = msg.snapshot; // drops our ref to the old snapshot
     ctx_->limits = &snapshot_->limits;
     ctx_->snapshot = snapshot_.get();
@@ -422,8 +502,16 @@ void BasicWorker<RingT, BufferRingT>::apply(ApplyConfig &msg) {
       }
       arm_accept(h, *slot);
     }
+    listeners_->for_each([this, &msg](Handle, ListenerSlot &slot) {
+      const auto *spec = snapshot_->find(slot.id);
+      slot.certificates = spec && msg.certificates
+                              ? msg.certificates->find(spec->tls)
+                              : nullptr;
+    });
   }
   msg.snapshot.reset(); // release BEFORE acking: retirement happens on control
+  msg.certificates.reset();
+  msg.tls_reservation.reset();
   if (msg.ack) {
     msg.ack->complete(ok);
   }

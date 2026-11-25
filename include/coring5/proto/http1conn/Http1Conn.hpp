@@ -4,8 +4,8 @@
 // Http1::ServerSession (proto/http1session): it owns the fd, the ring
 // submissions and the timer; the session owns all protocol state.
 //
-//   recv CQE  -> session.on_data/on_eof -> sync()
-//   send CQE  -> session.on_sent        -> sync()
+//   plaintext CQEs -> session.on_data/on_eof/on_sent -> sync()
+//   TLS CQEs       -> TlsTransport -> ready drain -> plaintext and sync()
 //   timer     -> session.on_deadline    -> sync()
 //   exchange  -> on_exchange() (called by the Worker's ready-list drain)
 //
@@ -16,6 +16,7 @@
 
 #include "coring5/http/Handlers.hpp"
 #include "coring5/io/ConnCore.hpp"
+#include "coring5/net/TlsTransport.hpp"
 #include "coring5/obs/AccessLog.hpp"
 #include "coring5/proto/http1session/ServerSession.hpp"
 #include "coring5/proto/http1conn/Responders.hpp"
@@ -31,12 +32,14 @@ public:
 
   ConnCore core;
 
-  void start(IoContext &ctx);
+  void start(IoContext &ctx, TlsTransportPool *tls_pool = nullptr,
+             const std::shared_ptr<const OpenSslCertificateSet> &certificates = {});
   void on_cqe(IoContext &ctx, const Cqe &cqe, IoBufferRing::Lease &lease);
   void on_timer(IoContext &ctx, DeadlineKind kind);
   void on_drain(IoContext &ctx);
   // The ExchangePool delivered our exchange (Side::Ingress).
   void on_exchange(IoContext &ctx);
+  void on_tls(IoContext &ctx);
 
 #ifdef CORING5_FAKE_RING
   // Test-only: the S2 lifecycle tests inspect the sans-IO session's observable
@@ -65,6 +68,7 @@ private:
   ResponseKind response_kind_{ResponseKind::Synthetic};
   AccessRecord access_record_{};
   TimePoint request_started_{};
+  TlsTransportLease tls_;
   std::variant<std::monostate, FileResponder, ProxyResponder> adapter_;
   std::optional<Http1::ServerSession> s_; // destroyed before response storage
   uint32_t armed_epoch_{0};

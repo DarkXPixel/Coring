@@ -18,6 +18,16 @@ std::expected<void, std::string> Daemon::start() {
     return std::unexpected(v.error());
   }
   if (opts_.check_only) {
+    if (!parsed->certificate_sets.empty()) {
+      auto control = start_tls_preparation();
+      if (!control) {
+        return std::unexpected(std::move(control.error()));
+      }
+      if (auto prepared = prepare_certificates(parsed->certificate_sets);
+          !prepared) {
+        return std::unexpected(std::move(prepared.error()));
+      }
+    }
     return {};
   }
   drain_timeout_ = parsed->runtime.drain_timeout;
@@ -41,7 +51,8 @@ std::expected<void, std::string> Daemon::start() {
     }
   }
 
-  if (auto r = workers_.start(parsed->runtime, access_logs); !r) {
+  if (auto r = workers_.start(parsed->runtime, access_logs);
+      !r) {
     (void)stop();
     return std::unexpected(r.error());
   }
@@ -78,10 +89,15 @@ std::string Daemon::reload() {
   }
   return std::format(
       "OK generation={} listeners_added={} removed={} "
-      "limits_changed={} upstreams_changed={} routes_changed={} acked={}",
+      "limits_changed={} upstreams_changed={} routes_changed={} acked={} "
+      "tls_generation={}",
       r->generation, r->diff.added.size(), r->diff.removed.size(),
       r->diff.limits_changed, r->diff.upstreams_changed, r->diff.routes_changed,
-      r->workers_acked);
+      r->workers_acked, r->tls_generation);
+}
+
+std::expected<bool, std::string> Daemon::rotate_tickets() {
+  return config_->rotate_tickets();
 }
 
 std::string Daemon::stats() const {
@@ -95,8 +111,12 @@ std::string Daemon::status() const {
     return "starting";
   }
   const auto snap = config_->current();
-  return std::format("running workers={} generation={} listeners={}",
-                     workers_.size(), snap->generation, snap->listeners.size());
+  return std::format(
+      "running workers={} generation={} listeners={} tls_generation={} "
+      "certificate_sets={}",
+      workers_.size(), snap->generation, snap->listeners.size(),
+      snap->certificate_sets.empty() ? 0 : snap->generation,
+      snap->certificate_sets.size());
 }
 
 Result<> Daemon::stop() {

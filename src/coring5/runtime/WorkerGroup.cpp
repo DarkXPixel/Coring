@@ -88,6 +88,16 @@ void WorkerGroup::shutdown(Millis drain_timeout) {
     }
   }
   threads_.clear();
+  if (tls_initialized_) {
+    auto control = OpenSslControlScope::acquire();
+    retired_tickets_.reset();
+    tickets_.reset();
+    tls_generations_.clear();
+  }
+  tls_initialized_ = false;
+  for (std::size_t i = 0; i < mailboxes_.size(); ++i) {
+    (void)reclaim_openssl_worker(i);
+  }
   running_ = false;
 }
 

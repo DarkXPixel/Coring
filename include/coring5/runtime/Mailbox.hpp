@@ -18,6 +18,8 @@
 namespace Coring5 {
 
 struct StaticRoots;
+struct PreparedTls;
+class OpenSslTicketKeys;
 
 struct ListenerFd {
   ListenerId id;
@@ -33,13 +35,30 @@ struct ApplyConfig {
   std::shared_ptr<ReloadAck> ack; // may be null
   std::shared_ptr<const StaticRoots> roots{};
   UpstreamPool upstreams{};
+  std::shared_ptr<const PreparedTls> certificates{};
+  // Keep a successful preparation reserved through delayed apply delivery.
+  std::shared_ptr<ReloadAck> tls_reservation{};
+  const OpenSslTicketKeys *tickets{nullptr};
+};
+
+struct PrepareTls {
+  // If control times out, queued preparations can be skipped and any
+  // completed reservations can be retired without a rollback message.
+  std::weak_ptr<ReloadAck> reservation;
+};
+
+// Control retains the keys from enqueue until workers have switched away
+// and acknowledged. A null pointer pauses ticket use for a policy change.
+struct ApplyTickets {
+  const OpenSslTicketKeys *keys;
+  std::shared_ptr<ReloadAck> ack;
 };
 
 struct Shutdown {
   Millis drain_timeout{10000};
 };
 
-using Message = std::variant<ApplyConfig, Shutdown>;
+using Message = std::variant<ApplyConfig, Shutdown, PrepareTls, ApplyTickets>;
 
 class Mailbox {
 public:

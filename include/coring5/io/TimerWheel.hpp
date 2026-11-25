@@ -30,6 +30,9 @@ enum class DeadlineKind : uint8_t {
   KeepAlive,
   MaxLifetime,
   Drain,
+  TlsHandshake,
+  TlsShutdown,
+  TlsWriteStall,
 };
 
 class TimerNode {

@@ -2,9 +2,11 @@
 
 ## Reading policy
 - NEVER bulk-read `docs/` or `docs/adr/`. Do not read ADRs on routine tasks; the summary below is enough.
+- If the task mentions `TODO.md`, read it first. For milestone work, read its active checklist and
+  the matching section in `docs/ROADMAP.md` for open decisions, dependencies and acceptance evidence.
 - Read exactly ONE doc per subsystem (start with its "Quick Reference (TL;DR)" at the top, if present):
-  - Exchange / BodyStream / trailers / M4.1  -> `docs/EXCHANGE.md`
-  - Modules, layering, worker loop, OpTag, memory, protocols -> `docs/ARCHITECTURE.md`
+  - Exchange / BodyStream / trailers -> `docs/EXCHANGE.md`
+  - Modules, layering, worker loop, OpTag, TLS transport -> `docs/ARCHITECTURE.md`
   - Rules I1..I10 (inflight, close, handles, deadlines) -> `docs/INVARIANTS.md`
   - Config format, reload protocol, pools -> `docs/CONFIG_AND_RELOAD.md`
   - Tests, FakeRing, fuzzing, CI -> `docs/TESTING.md`
@@ -15,20 +17,16 @@
 - Do NOT modify or create `.md` files in `docs/` or `docs/adr/` unless the user explicitly asks.
 - Do not touch `build*/`, `.cache/`, `third_party/`, `compile_commands.json`, `.aider*`.
 
-## Terminal output
-- Always truncate build/test output: `cmake --build build 2>&1 | head -n 60`,
-  `ctest --test-dir build --output-on-failure 2>&1 | head -n 60`.
-- Never `cat` large files; use `grep -n` + line-range reads.
-
 ## Architecture invariants (summary of ADR 0001-0010)
 - Platform: Linux >= 6.1 only (ADR 0008). `Ring::create` returns `Unsupported` below. DEFER_TASKRUN
   optional (dropped on -EINVAL); optional features probed via `RingCaps`. No Windows/macOS.
 - Thread-per-core, share-nothing (ADR 0001): one pinned worker + one `io_uring` per core
   (SINGLE_ISSUER). Worker is constructed and `init()`ed ON its own thread (I1). Cross-thread edges only:
   Mailbox (control->worker), `ReloadAck`, single-writer metric shards. No locks on the data path.
-- Layering (ADR 0007): one static lib per module `coring5_<module>`; deps point DOWNWARD only;
-  checked by `tools/check_layering.py` + CMake. `config`, `http`, `proto/http1`, `mem`, `base` do not
-  depend on `io`/kernel (unit-testable anywhere).
+- Layering (ADR 0007) requires downward dependencies. Keep the CMake link graph and
+  `tools/check_layering.py` include allowlist in sync when adding a module or edge.
+  `config`, `http`, `mem`, `base`, `proto/http1`, and `proto/http1session` stay ring-independent.
+  Keep OpenSSL in `tls` and socket/ring work in transport and connection adapters.
 - Handles (ADR 0002, I4): `HandlePool` handles `{index, gen32}`, gen 0 invalid. `OpTag` user_data =
   `gen:32|index:20|kind:5|pool:4|aux:3` (explicit shifts). Stale lookup -> `stale_events`, must stay 0
   for own in-flight ops; stale peer links (Exchange sides, sessions) are normal, handle silently.
@@ -40,10 +38,12 @@
 - Buffers (ADR 0006, I10): provided buffer ring, one mmap slab per worker; `Lease` is move-only RAII,
   one recv->process->send step; never park a lease on an idle conn (copy partial head to bounded
   staging). `publish()` once per loop iteration.
-- Config (ADR 0004, I5/I8): `ConfigSnapshot` immutable, shared as `shared_ptr<const>`. All fallible work
-  (parse, validate, bind, DNS, certs) on the control thread; worker apply only swaps pointer, arms
-  accepts, cancels removed listeners; drops snapshot ref BEFORE ack. `[runtime]` needs restart; `[limits]`
-  and `[[listener]]` reload. Connections store ids (`ListenerId`, `UpstreamId`), never snapshot pointers.
+- Config (ADR 0004, I5/I8) uses immutable `ConfigSnapshot` and prepared resources. Parse, validate,
+  bind, resolve DNS and prepare certificate contexts on the control thread before publish. Worker
+  apply swaps prepared state, arms accepts, cancels removed listeners, and drops the old snapshot
+  ref BEFORE ack. Connections look up config by stable IDs and retain only narrow prepared
+  resources needed across reload. Preserve the sockets of kept listeners. Capacity fixed at
+  startup requires restart to grow.
 - Sans-IO (ADR 0005): parsers/framers (HTTP/1, H2, H3, TLS adapter) take bytes, emit events; no sockets.
   HTTP/1 parser is strict: rejects, never normalizes.
 - Data path (I6, I7, I9): no heap allocation, fixed-capacity pools, shed load (`conns_rejected`), never
@@ -53,15 +53,27 @@
   pick/connect/retry within one budget, health via `UpstreamPool` (epochs, passive ejection, panic
   mode). Received data copied into `mem/ChunkQueue` (ChunkPool) and lease released immediately.
   L4 stays OUTSIDE the Exchange layer.
-- M4 Exchange layer (ADR 0010, PROPOSED; details in EXCHANGE.md): protocol-neutral `Exchange` = head
-  blocks + two bounded `BodyStream`s (ReqStream I->R, ResStream R->I) + trailers; N ingress + M egress
-  adapters. Lifecycle per kind (H1 egress idle cache; H2/H3 pooled sessions w/ stream handles). TLS =
-  sans-IO `TlsSession` + `transport` module. Static files = body producer (`FileReader`), not an upstream.
-  New modules `http` (no ring), `transport`. Implemented so far: `BodyStream`, OpTag split (M4.0).
-  Invariant: queued + claimed <= H; wake on consume/abort/finish; events are level hints via ready list.
+- Exchange (ADR 0010, Accepted) owns protocol-neutral heads, trailers and two bounded `BodyStream`s.
+  Keep queued + claimed <= H, wake on consume/abort/finish, and treat ready-list events as level
+  hints. HTTP/1 upstream sockets have a worker-local idle cache. Static files produce response bodies.
+- M5 plans a sans-I/O `TlsSession` and an I/O-facing transport. Budget handshake work, ciphertext
+  and plaintext storage per worker. Account for library allocations and locks as well as Coring's
+  own, including handshakes, resumption, record I/O and teardown. Surface a design blocker if the
+  backend cannot meet I7. Keep certificate and ticket generations valid through in-flight handshakes
+  and retirement after reload, including ack timeouts. Measure loop stalls before proposing offload.
 
-## Workflow
-- Surgical changes; follow existing style (`.clang-tidy`, `clang-format`). `-Werror` is on.
-- New connection type: follow checklist at the end of `docs/INVARIANTS.md` (read only that section).
+## Workflow and verification
+- Keep changes surgical and follow `.clang-tidy` and `clang-format`. Keep `CORING5_WERROR=ON`.
+- For a new connection type, use the review checklist at the end of `docs/INVARIANTS.md`.
+  For I/O changes, verify the affected paths with the shared production/FakeRing seam.
+- Run `python3 tools/check_layering.py` when module boundaries change. For code changes, build only
+  affected targets with the Coring5 debug preset and a scratch build dir under `/tmp`. Select affected
+  CTest cases with `-R` or `-L`, `--no-tests=error`, `--output-on-failure`, and a short timeout.
+  Real-ring tests may skip on restricted hosts. Record skips separately from passes.
+- Capture build/test logs, print at most 60 lines, and preserve the command's exit status. See
+  the `run_log` example in [the guide](CORING5_GUIDE.md#build-and-test-under-tmp).
+- Run long fuzzing, soak tests and benchmarks only when the task calls for that evidence.
+  Planning changes need only relevant fast checks.
 
-- If the task mentions `TODO.md`, read it first; after completing a step, tick its checkboxes (never touch `docs/`).
+- Tick `TODO.md` only when the step and its named checks are complete. Record evidence, open decisions
+  and explicit deferrals. Keep historical closeout records intact.

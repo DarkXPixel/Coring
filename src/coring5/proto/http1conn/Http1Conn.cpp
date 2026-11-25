@@ -10,6 +10,40 @@ namespace {
 
 using Http1::SessionDeadline;
 
+class Http1TlsPlaintext final : public TlsPlaintext {
+public:
+  explicit Http1TlsPlaintext(Http1::ServerSession &session) noexcept
+      : session_(session) {}
+
+  bool receiving() const noexcept override {
+    return session_.rx() != Http1::RxState::Stopped;
+  }
+  uint32_t receive_credit() noexcept override {
+    return session_.prepare_recv();
+  }
+  void on_plaintext(std::span<const std::byte> bytes) noexcept override {
+    session_.on_data(
+        {reinterpret_cast<const char *>(bytes.data()), bytes.size()});
+  }
+  std::span<const std::byte> pending_send() noexcept override {
+    return session_.next_send();
+  }
+  void on_staged(uint32_t bytes) noexcept override { session_.on_sent(bytes); }
+  std::optional<CloseRequest> close_request() const noexcept override {
+    if (!session_.should_close()) {
+      return std::nullopt;
+    }
+    return CloseRequest{session_.close_reason(), session_.hard_failed()};
+  }
+  Errc on_peer_close() noexcept override {
+    session_.on_eof();
+    return session_.hard_failed() ? session_.close_reason() : Errc::Eof;
+  }
+
+private:
+  Http1::ServerSession &session_;
+};
+
 DeadlineKind to_kind(SessionDeadline k) noexcept {
   switch (k) {
   case SessionDeadline::KeepAlive:
@@ -51,7 +85,18 @@ SessionDeadline from_kind(DeadlineKind k) noexcept {
 
 } // namespace
 
-void Http1Conn::start(IoContext &ctx) {
+void Http1Conn::start(
+    IoContext &ctx, TlsTransportPool *tls_pool,
+    const std::shared_ptr<const OpenSslCertificateSet> &certificates) {
+  if (tls_pool) {
+    auto transport =
+        tls_pool->claim(core.self(), certificates, ctx.accepted.listener);
+    if (!transport) {
+      TlsTransport::reject(ctx, core, transport.error().code);
+      return;
+    }
+    tls_ = std::move(*transport);
+  }
   context_ = &ctx;
   listener_ = ctx.accepted.listener;
   Http1::RequestObserver observer{
@@ -75,17 +120,22 @@ void Http1Conn::start(IoContext &ctx) {
     observer.on_begin = [](void *self) noexcept {
       static_cast<Http1Conn *>(self)->begin_request();
     };
-    observer.on_parsed = [](void *self, const Http1::RequestHead &head) noexcept {
+    observer.on_parsed = [](void *self,
+                            const Http1::RequestHead &head) noexcept {
       static_cast<Http1Conn *>(self)->capture_request_head(head);
     };
-    observer.on_complete =
-        [](void *self, const Http1::RequestOutcome &outcome) noexcept {
-          static_cast<Http1Conn *>(self)->log_request(outcome);
-        };
+    observer.on_complete = [](void *self,
+                              const Http1::RequestOutcome &outcome) noexcept {
+      static_cast<Http1Conn *>(self)->log_request(outcome);
+    };
   }
   s_.emplace(*ctx.exchanges, *ctx.stage, *ctx.limits, ctx.buffers.buf_size(),
              SideRef{core.self(), 0}, observer);
-  sync(ctx);
+  if (tls_) {
+    tls_->start(ctx, core);
+  } else {
+    sync(ctx);
+  }
 }
 
 void Http1Conn::begin_request() noexcept {
@@ -165,7 +215,7 @@ void Http1Conn::select_route(const Http1::RequestHead &head) noexcept {
       adapter_
           .emplace<ProxyResponder>(
               ctx, std::get<ProxyRoute>(*match.action).upstream_id)
-          .start(ctx, core, ex, head);
+          .start(ctx, core, ex, head, tls_ != nullptr);
     } else {
       (void)ex.respond_synthetic(503);
     }
@@ -200,6 +250,10 @@ void Http1Conn::apply_response(Exchange &ex) noexcept {
 }
 
 void Http1Conn::arm_deadline(IoContext &ctx) {
+  if (tls_ && tls_->owns_deadline()) {
+    armed_epoch_ = 0; // restore the HTTP timer when the wire is idle again
+    return;
+  }
   const auto &d = s_->deadline();
   if (d.epoch == armed_epoch_) {
     return;
@@ -213,7 +267,7 @@ void Http1Conn::arm_deadline(IoContext &ctx) {
 }
 
 void Http1Conn::sync(IoContext &ctx) {
-  if (core.closing()) {
+  if (core.closing() || (tls_ && !tls_->serving_plaintext())) {
     return;
   }
   s_->refresh_limits(*ctx.limits);
@@ -247,6 +301,10 @@ void Http1Conn::sync(IoContext &ctx) {
   if (core.closing()) {
     return;
   }
+  if (tls_) {
+    tls_->wake();
+    return;
+  }
   if (!send_inflight_) {
     const auto out = s_->next_send();
     if (!out.empty()) {
@@ -277,13 +335,36 @@ void Http1Conn::sync(IoContext &ctx) {
   arm_deadline(ctx);
 }
 
+void Http1Conn::on_tls(IoContext &ctx) {
+  if (core.closing()) {
+    return;
+  }
+  if (tls_->serving_plaintext()) {
+    s_->refresh_limits(*ctx.limits);
+  }
+  Http1TlsPlaintext application(*s_);
+  if (tls_->pump(ctx, core, application)) {
+    sync(ctx);
+  }
+  if (!core.closing()) {
+    arm_deadline(ctx);
+  }
+}
+
 void Http1Conn::on_cqe(IoContext &ctx, const Cqe &cqe,
                        IoBufferRing::Lease &lease) {
   const auto kind = cqe.tag.kind();
+  if (tls_ && cqe.tag.aux() == kAuxConnection &&
+      (kind == OpKind::Recv || kind == OpKind::Send)) {
+    tls_->complete(ctx, core, cqe, lease);
+    return;
+  }
   if (kind == OpKind::FileOpen || kind == OpKind::FileStat ||
       kind == OpKind::Read || kind == OpKind::Connect ||
       kind == OpKind::LinkTimeout || cqe.tag.aux() == kAuxPeer) {
-    auto *ex = ctx.exchanges->get(s_->exchange());
+    auto *ex = tls_ && !tls_->serving_plaintext()
+                   ? nullptr
+                   : ctx.exchanges->get(s_->exchange());
     if (ex) {
       if (auto *file = std::get_if<FileResponder>(&adapter_)) {
         file->complete(ctx, core, *ex, cqe);
@@ -337,6 +418,12 @@ void Http1Conn::on_cqe(IoContext &ctx, const Cqe &cqe,
 }
 
 void Http1Conn::on_timer(IoContext &ctx, DeadlineKind kind) {
+  if (tls_ && tls_->on_timer(ctx, core, kind)) {
+    return;
+  }
+  if (tls_ && !tls_->serving_plaintext()) {
+    return;
+  }
   if (kind == DeadlineKind::UpstreamRead ||
       kind == DeadlineKind::UpstreamWrite) {
     auto *ex = ctx.exchanges->get(s_->exchange());
@@ -355,6 +442,13 @@ void Http1Conn::on_timer(IoContext &ctx, DeadlineKind kind) {
 }
 
 void Http1Conn::on_drain(IoContext &ctx) {
+  if (tls_ && tls_->handshaking()) {
+    core.close(ctx, Errc::Shutdown);
+    return;
+  }
+  if (tls_ && !tls_->serving_plaintext()) {
+    return;
+  }
   s_->on_drain();
   sync(ctx);
 }
@@ -362,9 +456,12 @@ void Http1Conn::on_drain(IoContext &ctx) {
 void Http1Conn::on_exchange(IoContext &ctx) {
   if (core.closing()) {
     // Nothing may still read the exchange's buffers once no CQE is pending.
-    if (core.inflight() == 0) {
+    if (s_ && core.inflight() == 0) {
       s_->release();
     }
+    return;
+  }
+  if (tls_ && !tls_->serving_plaintext()) {
     return;
   }
   s_->on_exchange_events();

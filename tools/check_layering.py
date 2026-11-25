@@ -21,7 +21,7 @@ ALLOWED = {
     # sans-IO: no io, no net. (obs joins when stream counters land.)
     "http": {"base", "mem", "config"},
     "io": {"base", "mem", "config", "obs"},
-    "net": {"base", "io", "upstream"},
+    "net": {"base", "io", "mem", "tls", "upstream"},
     "proto/http1": {"base", "config"},
     # sans-IO server session: no io, no net.
     "proto/http1session": {"base", "mem", "config", "http", "proto/http1"},
@@ -61,6 +61,7 @@ ALLOWED = {
         "proto/http2",
         "proto/http3",
         "control",
+        "tls",
     },
 }
 

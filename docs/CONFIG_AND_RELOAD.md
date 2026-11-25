@@ -35,10 +35,11 @@ queue_low_watermark = 65536  # must be < high
 [[listener]]                 # hot-reloadable
 name = "echo"                # unique
 address = "127.0.0.1:8080"   # "ip:port", "[v6]:port", ":port"; numeric hosts only
-protocol = "echo"            # echo | l4 | http1 (stubs); http2/http3 rejected for now
+protocol = "echo"            # echo | l4 | http1; http2/http3 rejected for now
 max_connections = 5000       # optional, per worker: this listener's share of its pool
 # upstream = "name"          # required for protocol = "l4"; must name an [[upstream]]
-# route / tls                # names resolved against future catalogues (M4-M5)
+# route = "name"             # optional HTTP/1 route set
+# tls is reserved for M5; the current runtime serves plaintext HTTP/1
 
 [[upstream]]                 # hot-reloadable; identity = name
 name = "backends"            # unique
@@ -167,14 +168,19 @@ Security: socket created mode 0660, `SO_PEERCRED` must match the daemon's euid
 or root, 1 s receive timeout. Known limitation: one client at a time with
 blocking I/O (ROADMAP M2 replaces it with an event-driven server).
 
-## 5. Where this is going
+## 5. Prepared resources and M5 TLS
 
-`RoutingControl`/`WorkerRouting` in `include/coring4/routing` already implement
-the same pattern for route tables (compile once on the control thread, share
-`shared_ptr<const RouteTable>`, per-worker pointer swap, stable `RouteBinding`s
-in sessions). M4 moves them under `coring5/routing` and folds the route table
-into `ConfigSnapshot`. One change is required when doing so: `install()` can
-currently fail on the worker if a bound route set is missing; validate bound
-names against the _whole_ snapshot on the control thread so the worker side
-becomes infallible (I5). Certificates (M5) and upstream catalogues (M3) follow
-the same shape: build on the control thread, publish immutable, reference by id.
+Route sets and upstream specs live in `ConfigSnapshot`. `ConfigManager`
+resolves bindings and prepares upstream tables and static roots before posting
+`ApplyConfig`.
+
+M5 will follow that pattern for TLS. Keep certificate-set metadata and
+listener bindings in config data. Load and validate certificate chains and keys
+on the control thread, then send prepared immutable TLS resources alongside the
+snapshot. Reuse preparation in `--check-config`, which runs before workers
+start. Certificate rotation keeps the listener ID and sockets. Each new TLS
+session takes its certificate catalogue from the worker's current generation.
+Keep TLS resources alive through handshakes and sessions that use them, and
+retire them on the control side after worker handoff and final use. Design this
+for delayed acks and successive reloads. Put TLS schema and policy choices in
+the [M5 checklist](../TODO.md#m50-resolve-scope-and-feasibility) until resolved.

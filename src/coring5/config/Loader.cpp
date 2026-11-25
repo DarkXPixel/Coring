@@ -1,5 +1,6 @@
 #include "coring5/config/Loader.hpp"
 
+#include "CertificateLoader.hpp"
 #include "RouteLoader.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
@@ -158,6 +159,11 @@ ConfigResult parse_config(std::string_view text) {
     return std::unexpected(std::move(routes.error()));
   }
   out.routes = std::move(*routes);
+  auto sets = parse_certificate_sets(root);
+  if (!sets) {
+    return std::unexpected(std::move(sets.error()));
+  }
+  out.certificate_sets = std::move(*sets);
 
   if (const auto *rt = root["runtime"].as_table()) {
     auto &r = out.runtime;
@@ -171,6 +177,8 @@ ConfigResult parse_config(std::string_view text) {
     C5_TRY(read_uint(*rt, "relay_memory_mib", r.relay_memory_mib, "runtime"));
     C5_TRY(read_uint(*rt, "http1_stage_bytes", r.http1_stage_bytes, "runtime"));
     C5_TRY(read_ms(*rt, "tick_ms", r.tick, "runtime"));
+    C5_TRY(read_uint(*rt, "tls_sessions_per_worker", r.tls_sessions_per_worker,
+                     "runtime"));
     C5_TRY(read_ms(*rt, "drain_timeout_ms", r.drain_timeout, "runtime"));
     C5_TRY(
         read_ms(*rt, "reload_ack_timeout_ms", r.reload_ack_timeout, "runtime"));
@@ -321,7 +329,13 @@ ConfigResult parse_config(std::string_view text) {
         spec.route = std::move(*route);
       }
       spec.upstream = (*t)["upstream"].value_or(std::string{});
-      spec.tls = (*t)["tls"].value_or(std::string{});
+      if (t->contains("tls")) {
+        auto tls = (*t)["tls"].value<std::string>();
+        if (!tls) {
+          return std::unexpected("listener tls must be a string");
+        }
+        spec.tls = std::move(*tls);
+      }
       if (spec.name.empty()) {
         return std::unexpected(std::format("listener #{} has no 'name'", i));
       }
@@ -437,7 +451,9 @@ ConfigResult load_config_file(const std::string &path) {
   return parse_config(ss.str());
 }
 
-std::expected<void, std::string> validate_config(const ParsedConfig &cfg) {
+std::expected<void, std::string> validate_config(const ParsedConfig &cfg,
+                                                 const RuntimeConfig *running) {
+  C5_TRY(validate_certificate_sets(cfg));
   const auto &log = cfg.access_log;
   if ((log.rotate_bytes == 0) != (log.rotate_files == 0) ||
       (log.path.empty() && log.rotate_bytes != 0)) {
@@ -490,6 +506,21 @@ std::expected<void, std::string> validate_config(const ParsedConfig &cfg) {
   // Pools: recomputed here (not trusted from the struct) so that hand-built
   // configs are validated too.
   const PoolCapacities cap = derive_pool_capacities(r, cfg.listeners);
+  const auto &startup_cap = running ? running->pool_capacity : cap;
+  if (r.tls_sessions_per_worker > RuntimeConfig::kMaxTlsSessions ||
+      r.tls_sessions_per_worker > startup_cap[pool_index(PoolId::Http1)]) {
+    return std::unexpected(std::format(
+        "[runtime] tls_sessions_per_worker must be <= {} and fit the startup "
+        "HTTP/1 pool",
+        RuntimeConfig::kMaxTlsSessions));
+  }
+  if (r.tls_sessions_per_worker == 0 &&
+      std::ranges::any_of(cfg.listeners, [](const ListenerSpec &s) {
+        return !s.tls.empty();
+      })) {
+    return std::unexpected(
+        "TLS listeners require positive [runtime] tls_sessions_per_worker");
+  }
   uint64_t total = 0;
   for (const uint32_t c : cap) {
     total += c;

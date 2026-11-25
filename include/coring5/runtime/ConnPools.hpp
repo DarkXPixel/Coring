@@ -10,6 +10,7 @@
 // a pool of capacity 0 allocates nothing and rejects every spawn.
 
 #include "coring5/io/ConnPool.hpp"
+#include "coring5/net/TlsTransport.hpp"
 #include "coring5/proto/http1conn/Http1Conn.hpp"
 #include "coring5/proto/http2/Http2Conn.hpp"
 #include "coring5/proto/http3/Http3Conn.hpp"
@@ -60,6 +61,30 @@ public:
   // is full or has capacity 0; `fd` is then untouched.
   [[nodiscard]] bool spawn(PoolId id, IoContext &ctx, FdOwner &fd) {
     return visit(id, [&](auto &p) { return p.spawn(ctx, fd) != nullptr; });
+  }
+
+  [[nodiscard]] bool spawn_https(
+      IoContext &ctx, FdOwner &fd, TlsTransportPool &tls,
+      const std::shared_ptr<const OpenSslCertificateSet> &certificates) {
+    return http1_.spawn(ctx, fd, &tls, certificates) != nullptr;
+  }
+
+  [[nodiscard]] bool on_tls(IoContext &ctx, ConnRef owner) {
+    auto *conn =
+        owner.pool == PoolId::Http1 ? http1_.get(owner.handle) : nullptr;
+    if (!conn) {
+      return false;
+    }
+    conn->on_tls(ctx);
+    return true;
+  }
+
+  void expire_tls(IoContext &ctx, ConnRef owner) {
+    visit(owner.pool, [&](auto &pool) {
+      if (auto *conn = pool.get(owner.handle)) {
+        conn->core.close(ctx, Errc::Timeout);
+      }
+    });
   }
 
   // False for a stale or invalid handle.

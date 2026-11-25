@@ -183,7 +183,12 @@ Conventions:
   `websocat`; client disconnect at every request state; the smuggling corpus
   end to end; static-file path escape (`..`, `%2e%2e`, `%2f`, backslash,
   double-encoding).
-- **M5:** `openssl s_client` SNI/ALPN/resumption/wrong cert; `testssl.sh`.
+- **M5:** Use an in-memory TLS peer for byte-progress and error cases, FakeRing
+  for transport accounting and teardown, and a real ring for HTTPS behavior.
+  Check SNI certificates, ALPN, wrong-name verification and resumption with
+  `openssl s_client`, then run `testssl.sh` against the agreed policy. Require
+  zero failed full handshakes during certificate reload on kept listeners.
+  See the [M5 acceptance checklist](../TODO.md#m55-record-milestone-acceptance).
 - **M6:** reload under load with routes/certs/upstreams changing; SIGTERM under
   load; `kill -9` + restart.
 - **M8/M10:** `h2spec`; QUIC interop runner; migration; `tc netem` loss/reorder.

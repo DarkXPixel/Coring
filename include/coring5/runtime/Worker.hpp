@@ -24,6 +24,7 @@
 #include "coring5/obs/Metrics.hpp"
 #include "coring5/runtime/ConnPools.hpp"
 #include "coring5/runtime/Mailbox.hpp"
+#include "coring5/tls/OpenSsl.hpp"
 #include "coring5/upstream/UpstreamPool.hpp"
 #include <expected>
 #include <memory>
@@ -31,6 +32,8 @@
 #include <vector>
 
 namespace Coring5 {
+
+class OpenSslCertificateSet;
 
 struct WorkerInit {
   WorkerId id;
@@ -48,7 +51,7 @@ public:
   BasicWorker(const BasicWorker &) = delete;
   BasicWorker &operator=(const BasicWorker &) = delete;
 
-  // Pin -> ring -> buffer ring -> pools. Must run on the worker thread.
+  // Pin -> ring -> buffer ring -> connection pools. Runs on the worker.
   [[nodiscard]] std::expected<void, std::string> init();
   // Runs until a Shutdown message has been fully processed.
   void run();
@@ -63,6 +66,7 @@ private:
     ListenerSlot(ListenerId i, FdOwner f) : id(i), fd(std::move(f)) {}
     ListenerId id;
     FdOwner fd;
+    std::shared_ptr<const OpenSslCertificateSet> certificates;
     uint8_t pending_ops{0}; // accept (until a CQE without F_MORE) + cancel
     bool accept_armed{false};
     bool removing{false};
@@ -78,6 +82,7 @@ private:
   void on_tick();
 
   // ---- control messages ----
+  void prepare_tls(const PrepareTls &msg);
   void apply(ApplyConfig &msg);
   void begin_shutdown(const Shutdown &msg);
 
@@ -89,6 +94,7 @@ private:
   void arm_mailbox();
   void drain_exchanges();
   void reap_closed();
+  void retire_tls_if_idle();
   void publish_pool_gauges();
   void check_shutdown_progress();
   [[nodiscard]] Handle find_listener(ListenerId id);
@@ -112,6 +118,8 @@ private:
   IdleUpstreams idle_upstreams_;
   std::unique_ptr<ExchangePool> exchanges_;
   std::unique_ptr<HandlePool<ListenerSlot>> listeners_;
+  OpenSslTicketState tickets_;
+  std::unique_ptr<TlsTransportPool> tls_;
   std::unique_ptr<ConnPools> connections_;
 
   __kernel_timespec tick_ts_{};
@@ -122,6 +130,9 @@ private:
   bool mailbox_armed_{false};
   TimePoint drain_deadline_{};
   bool initialized_{false};
+  std::weak_ptr<ReloadAck> tls_reservation_;
+  bool tls_enabled_{false};
+  bool openssl_retired_{false};
 };
 
 // Match the build-target seam used by IoContext and the protocol pools.
