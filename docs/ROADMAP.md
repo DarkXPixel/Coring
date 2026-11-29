@@ -2,71 +2,55 @@
 
 ## 1. Definition of "production-ready"
 
-| Tier                     | Meaning                                                                                                         | Reached at |
-| ------------------------ | --------------------------------------------------------------------------------------------------------------- | ---------- |
-| **T1 Usable**            | HTTP/1.1 + TCP proxy + static files, TLS, hot reload, graceful shutdown. You'd run your own services behind it. | M6         |
-| **T2 Hardened**          | Fuzzed parsers, smuggling-safe, limits/timeouts everywhere, metrics, 7-day soak without growth in RSS or fds.   | M7         |
-| **T3 Full protocol set** | HTTP/2, UDP, HTTP/3 — each optional and independent.                                                            | M8–M10     |
+| Tier | Qualification outcome | Gate |
+| --- | --- | --- |
+| T1 Usable | TCP relay, HTTP/1.1, static files, downstream and upstream TLS, graceful drain and component reload | M6 |
+| T2 Hardened | Bounded resources, strict HTTP translation, defensive tests, observable pressure and a scoped seven-day soak | M7 |
+| T3 Full release | TCP and UDP relay plus HTTP/1.1, H2 and H3 in both directions. Mixed traffic, nine HTTP pairings and an integrated seven-day soak | M10 |
 
-Targets (to be measured, not yet measured), on identical hardware against nginx
-with equal cores: ≥ nginx RPS/core on small keep-alive requests; p99.9 no worse
-than nginx at 60% of saturation; zero failed requests during reload; < 10 KB
-per idle connection.
+Approve numerical targets against deployment hardware before qualification. Historical comparison targets were at least nginx's requests/core for small keep-alive requests on equal cores, comparable p99.9 at 60% saturation, zero failed requests during reload and under 10 KB per idle connection. These targets remain unqualified until the profile, threshold and measurement have been recorded. [Performance contract](PERFORMANCE.md)
 
 ## 2. Where we are
 
-```
-M0 Triage            ██████████  done (as the Coring5 skeleton; see §4)
-M1 I/O core          ██████████  done, including FakeRing and seeded lifecycle tests
-M2 Runtime           ██████████  done, including event-driven control and access-log writer
-M3 L4 proxy          █████████░  implemented; physical-link acceptance and optional splice deferred
-M4 HTTP/1.1          ██████████  implemented and accepted; current-harness one-hour fuzz refresh deferred
-M5 TLS               ░░░░░░░░░░  scoped below; implementation pending
-M6 Config manager    ██████░░░░  listener/limit and route/upstream reload implemented; see M5 and M6 gates
-M7 Hardening         █░░░░░░░░░  systemd unit, parser strictness; limits per IP etc. pending
-M8 HTTP/2            ░░░░░░░░░░
-M9 UDP relay         ░░░░░░░░░░
-M10 HTTP/3           ░░░░░░░░░░
-```
+| Milestone | Current state and evidence boundary |
+| --- | --- |
+| M0–M2 | Closed at recorded scope. Layering, CI, the real/FakeRing seam, worker lifecycle, daemon, Unix CLI, access logs and NUMA tooling exist. |
+| M3 | TCP relay implementation closed. Loopback and churn evidence is available. Physical-link acceptance and optional splice remain deferred. |
+| M4 | HTTP/1.1 closed at recorded scope. The current-harness one-hour fuzz refresh is deferred. |
+| **M5** | **Open.** Inbound HTTP/1 TLS 1.3, prepared certificates, counted transport and rotating tickets exist. Runtime safety, scaling, deployment qualification and upstream TLS are open. |
+| M6–M7 | Partial foundations exist for config reload and hardening. Transaction, pressure and general Exchange gates are open. |
+| M8–M10 | Mandatory release work. H2/H3 placeholders, UDP relay and multiprotocol qualification are outside the verified implementation. |
 
-See the [M0–M4 closeout and deferrals](../TODO.md) for recorded acceptance evidence.
+**Implemented** identifies code reachable from its supported entry point. **Verified** requires named passing checks and their scope. **Qualified** requires all mandatory functional, safety, resource, security and performance gates on the approved profile. **Released** requires supported binaries, configuration, operating procedures and a release record. [Audit and historical evidence](../TODO.md#m0m5-technical-audit)
+
+The historical security and performance evidence has the following scope. New deployment gates apply to future changes through their named backlog owners.
+
+| Foundation | Security or correctness evidence | Performance or resource evidence |
+| --- | --- | --- |
+| M0 | Compile and link isolation, warnings and CI guard the module boundaries. | The skeleton has no standalone traffic qualification. Use the first safe runnable profile for comparisons. |
+| M1 | Seeded completion ordering and handle reuse cover normal closure. Forced-stop kernel ownership belongs to M5.03. | Count outstanding operations, slots and provided buffers. Compare loop service under CQ backlog in M5.07. |
+| M2 | Authentication and bounded control clients, signal drain and listener ownership have recorded tests. | Preserve the echo scaling results. Reload responsiveness with a stalled worker belongs to M6.03. |
+| M3 | Preserve integrity, half-close and bounded slow-reader coverage. | Keep the reported churn and loopback results. M7.02 owns physical-link evidence. |
+| M4 | Preserve strict framing, static path and trailer regression results. | Keep the historical HTTP/1 comparison and fuzz harness versions. M5.05 and M7.02 own fresh density and hardening profiles. |
 
 ## 3. Milestones
 
-Each milestone ends with a demoable binary and an automated acceptance test.
-Estimates assume ~10 h/week and are rough; expect up to 2× slip. M8–M10 are
-independent: if time runs out, T1 + M7 is still a complete project.
+Time estimates in historical headings are retained for reference. Each future milestone needs its own security and performance evidence. M0–M4 keep their historical closeouts. M5 owns the runtime defects found in those foundations. [Dependencies and acceptance owners](../TODO.md#active-development-backlog)
 
 ### M0 — Triage ✔
 
 New tree `coring5/` with per-module libraries, warnings-as-errors, sanitizer
 presets, CI, layering check. The known Coring4 defects were fixed _by
 construction_ in the new code rather than patched (list in MIGRATION.md).
-Legacy code stays buildable (`CORING_BUILD_LEGACY=ON`) until M4 works, then
-moves to `legacy/` and is deleted.
+Legacy targets remain separately buildable. Their relocation is deferred.
 
 ### M1 — I/O core (finish)
 
-Done: `Ring`, `OpTag`, `BufferRing`, `HandlePool`, `TimerWheel`, `Connection`
-lifecycle, `EchoConnection`.
-**Remaining:**
-
-1. `FakeRing` (test double with the same API as `Ring`, scripted CQEs; link-time
-   seam) and randomized lifecycle tests — see TESTING.md §4. This is the main
-   missing safety net and should come before M3.
-2. Acceptance: thousands of seeded schedules end with `live()==0`, buffer ring
-   full, `inflight==0`, `stale_events==0`.
+Production and FakeRing share the compile-time worker seam. Seeded schedules verify final-CQE reaping, pool and buffer recovery, zero stale own events and zero in-flight work at normal closure. M5.03 extends this proof to forced shutdown. [Lifecycle evidence](../TODO.md#m0m4-closeout)
 
 ### M2 — Runtime (finish)
 
-Done: `WorkerGroup` (two-phase start, errors reported), per-worker
-`SO_REUSEPORT` listeners, `Mailbox`, `signalfd`, graceful drain, metric shards.
-**Remaining:** event-driven `ControlServer` (own ring or epoll; no blocking
-per-client I/O); access-log SPSC → writer thread with rotation; NUMA-aware CPU
-list helper.
-Acceptance: SIGTERM under load drains within the deadline with no dropped
-in-flight response; echo throughput scales with cores (first benchmark, see
-BENCHMARKING.md).
+The worker group, per-worker listeners, mailbox, signalfd, control server with bounded nonblocking clients, log writer and topology helper are implemented. Graceful signal drain and echo scaling were measured. The control callback can still wait for reload ACK. M6.03 owns responsive transaction status under a stalled worker. [M2 evidence](../TODO.md#milestone-status)
 
 ### M3 — L4 TCP proxy (2 wk)
 
@@ -104,65 +88,58 @@ tests.
 Acceptance: parser fuzz clean for 1 h; the request-smuggling corpus is rejected;
 first benchmark vs nginx recorded.
 
-### M5 — TLS (3 wk)
+<a id="m5--tls-3-wk"></a>
 
-The planning baseline is inbound HTTP/1 TLS termination on named listener
-certificate sets. The current build has a `TlsSession` stub and reads
-`listener.tls`; accepts and HTTP I/O still use plaintext. Confirm ingress scope,
-deployment policy, and OpenSSL feasibility against I7 before implementing.
+### M5 — TLS and runtime safety
 
-1. Build a bounded sans-I/O OpenSSL memory-BIO adapter.
-2. Prepare certificate contexts and the immutable SNI catalogue on the control
-   thread. Apply ALPN for HTTP/1.1 and reload certificate generations on kept
-   listeners, preserving active TLS sessions. Include TLS-specific validation
-   in `--check-config`.
-3. Add the counted transport that feeds the existing HTTP/1 session and Exchange
-   path.
-4. Add session tickets with shared rotating keys and verify resumption across
-   workers, overlap and retirement. Keep worker state and queued bytes bounded.
-5. Close with an HTTPS demo, automated lifecycle and reload checks, clean
-   `testssl.sh` results against the agreed policy, full/resumed handshakes per
-   second and loop-stall measurements. Certificate replacement under handshake
-   load must produce zero failed handshakes. Bad material must leave the old
-   generation serving.
+Keep the implemented TLS 1.3 ingress and inline transport. **M5.03 is the first runtime implementation.** M5.15 captures original baselines alongside A and C where safe. An unsafe or unsupported scenario is recorded and first measured on the earliest safe revision. Safety fixes proceed immediately.
 
-Measure handshake cost inline before deciding on a helper thread. kTLS remains
-optional. The open decisions and detailed acceptance checklist are in
-[TODO.md](../TODO.md#m5-tls-implementation-plan).
+| Phase | Dependencies and intermediate exit |
+| --- | --- |
+| M5-A — Runtime safety and correctness | M5.03 proves quiescence before reuse. M5.04 reserves listener capacity, M5.09 aligns limits, and M5.14 bounds transitively retained generations, policy changes and delayed ACK. |
+| M5-B — Memory architecture and resource scaling | M5.01 absorbs M5.14 reservations into one process ledger. M5.02 requires the I/O proof, ledger, limit contract and baseline disposition. M5.05 measures responder storage removed from idle HTTP/1 slots. |
+| M5-C — Cryptographic backend research | Start M5.10 on the existing runtime alongside A and B. Attribute shared synchronization, actual waits, allocator ownership and retained mappings. Establish feasibility before backend-specific scaling work. |
+| M5-D — Scalable and bounded TLS runtime | M5.06 proves application-data exchange at 63, 64, 65 and 1,024 simultaneously established sessions on one worker, including admission, idle progress, reuse and bounded work. M5.07 budgets all worker classes and measures indivisible calls. M5.08 protects admitted work. Repeat M5.10 on the integrated runtime. |
+| M5-E — Complete upstream TLS | M5.11 verifies trust and peer identity. M5.12 pools complete sessions, fences incompatible idle sessions on worker apply and preserves active operations. M5.14 supplies retirement within M5. |
+| M5-F — Production qualification | M5.13 exercises both TLS hops on an approved profile. Require policy, interoperability, shutdown, overload, rotation, resource and latency gates. |
+
+A kept-listener rotation must sustain valid handshakes. Include forced allocation failure, secure verification failure, full/resumed throughput, record throughput and worker tails. Deployment backend and numerical thresholds remain open. Keep kTLS optional and measure inline handshake cost before considering offload. [M5 tasks](../TODO.md#m5-03) · [Backend gates](ARCHITECTURE.md#tls-backend-qualification)
 
 ### M6 — Config manager (finish) (3 wk)
 
-Listener/limit changes, route sets and upstreams already use the reload path.
-M5 owns the TLS certificate catalogue, TLS-specific checks and certificate
-rotation under handshake load. M6 owns the integrated reload acceptance across
-listeners, routes, upstreams and certificates, remaining cross-reference checks,
-and drain deadlines for connections on removed listeners. **T1 reached here.**
-Acceptance: reload loop under 70% of saturation — 0 failed requests, 0 resets;
-bad config rejected with the old one serving.
+M6.01 diffs effective listeners, routes, upstreams and TLS material. M6.02 generalizes retirement, M6.03 exposes transactions through the existing daemon/CLI, and M6.04 qualifies graceful reload at 70% of saturation. Require zero failed valid requests and resets on kept listeners, bounded retention and approved latency. Serialized prepare → commit → acknowledge → retire provides per-worker application until full ACK. Timeout returns PENDING and DEGRADED with worker progress. Status and shutdown stay available. Removed listeners stop accepting and drain admitted work to its configured deadline.
+
+M6.05 qualifies legacy ticket invalidation on every accepted reload (all) and explicit policy-scoped invalidation (affected), independent key rotation and authenticated global/selective revocation. Existing configurations use all. Recommend affected for new profiles after qualification. Separate config generation, effective TLS policy generation and key epoch. [Reload contract and migration](CONFIG_AND_RELOAD.md#ticket-invalidation-and-migration)
 
 ### M7 — Hardening (3 wk) → T2
 
-Per-IP connection limits and rate limits; slowloris/header-bomb limits using
-the existing deadlines; access-log ring + writer; more fuzz targets (chunked
-decoder, path normalizer, config, SNI/ClientHello); seccomp/systemd review;
-7-day soak with chaos injection.
-Acceptance: no growth in RSS or fds over 7 days; `stale_events == 0`.
+M7.01 gives Exchange independent endpoints, owned metadata, distinct stream budgets and shared HTTP semantics. M7.02 qualifies TCP/HTTP/1 limits, slow peers, parser fuzzing, static paths, per-peer admission and service sandboxing. Include chunk decoding, static-path normalization, config and TLS/SNI input in the fuzz corpus. Retain the scoped seven-day hardening soak with fault injection, physical NIC and updated fuzz evidence. Compare density, stalls and reload latency against the approved profile. [Exchange](EXCHANGE.md#protocol-independent-exchange) · [Security gates](SECURITY.md)
 
-### M8 — HTTP/2 (optional, 4–5 wk)
+<a id="m8--http2-optional-45-wk"></a>
 
-nghttp2 adapter, flow control mapped to relay watermarks, stream/header limits.
-Acceptance: `h2spec` passes; rapid-reset and CONTINUATION-flood tests survive
-with bounded CPU.
+### M8 — HTTP/2
 
-### M9 — UDP relay (optional, 2 wk)
+M8.01 delivers ingress and M8.02 multiplexed upstream sessions with nghttp2. Require conformance, interoperability, consumption-based flow control, stream isolation, GOAWAY draining and trust-scoped reuse. Exercise Rapid Reset, control-frame load and HPACK/header limits against worker CPU, memory and tail budgets.
 
-Session table with timeouts, multishot `recvmsg`, per-session upstream socket.
-Acceptance: echo and DNS-style load tests.
+<a id="m9--udp-relay-optional-2-wk"></a>
 
-### M10 — HTTP/3 (optional, 8+ wk, largest risk)
+### M9 — UDP relay
 
-ngtcp2 + nghttp3, UDP GSO/GRO, worker id in the connection ID + reuseport eBPF
-steering. Acceptance: a QUIC interop-runner subset passes.
+M9.01 owns counted `recvmsg`/`sendmsg`, including multishot receive when supported and a single-shot fallback. M9.02 owns the upstream socket and return endpoint per flow, response routing and aggregate amplification accounting. Verify echo and DNS-style asymmetric-service profiles, datagram boundaries, classified drops, per-source and per-listener caps across workers, slow peers and TCP/TLS/HTTP progress under UDP pressure. Record packet rate and per-flow fairness.
+
+<a id="m10--http3-optional-8-wk-largest-risk"></a>
+
+### M10 — QUIC, HTTP/3 and release
+
+M10.01 qualifies ngtcp2, the full crypto adapter, CID ownership, migration, path validation and bounded loss recovery. Exercise worker-routable CIDs with Linux reuseport eBPF steering, the contracted QUIC interop-runner cases and UDP GSO/GRO with measured capability fallbacks. M10.02 and M10.03 deliver H3 ingress and egress with nghttp3. Require independent peers, address-validation, replay, QPACK and stream-pressure gates. M10.04 requires every pairing below.
+
+| Downstream / upstream | HTTP/1.1 | HTTP/2 | HTTP/3 |
+| --- | --- | --- | --- |
+| HTTP/1.1 | Required | Required | Required |
+| HTTP/2 | Required | Required | Required |
+| HTTP/3 | Required | Required | Required |
+
+Exercise streaming, heads, trailers, cancellation, pressure, reuse/multiplexing, upstream failures, timeouts, reload, trust changes, malformed traffic and recovery for each applicable pairing. Run TCP relay, UDP relay and all three HTTP versions together for the integrated seven-day soak. Require the approved workload, stable resources, classified failures and bounded tails. [Release qualification](PERFORMANCE.md#release-and-soak)
 
 ## 4. What the skeleton already covers vs. the original plan
 
@@ -178,26 +155,14 @@ steering. Acceptance: a QUIC interop-runner subset passes.
 
 ## 5. Risks
 
-| Risk                                                                                     | Mitigation                                                                                                                          |
-| ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| Lifecycle bugs (late/stale CQEs, double close)                                           | I2/I3/I4; build `FakeRing` randomized tests before M3                                                                               |
-| Scope creep (HTTP/3 first, "one more feature")                                           | Tier gates: no M8+ before M7                                                                                                        |
-| Container/seccomp blocks `io_uring` (docker default profile; `kernel.io_uring_disabled`) | Startup probe with a clear error (done, see OPERATIONS.md); integration tests skip with a reason                                    |
-| Tail latency from slow work on the loop                                                  | `loop_ns` histogram from day one; helper thread only if data says so                                                                |
-| Kernel feature drift                                                                     | `RingCaps` probing; kernel test matrix (6.1 + current)                                                                              |
-| `SO_REUSEPORT` drops a closed member's accept queue                                      | Never close kept listeners on reload (done); stop-arm-then-drain for removal; pass fds via `SCM_RIGHTS` for binary upgrade (future) |
-| Solo burnout                                                                             | Each milestone demoable; write the acceptance test first                                                                            |
+| Risk | Evidence or gate |
+| --- | --- |
+| Kernel-visible storage outlives a connection, early fd reuse or missed CQE | M5.03 owner matrix and FakeRing plus real io_uring on minimum and deployment kernels. Restricted-host skips remain blockers. |
+| Allocator fragmentation, retired generations or indivisible library work stall a worker | M5.01, M5.07, M5.10 and M5.14 charge transitive ownership and measure per-call cost and wait duration. |
+| A removed reuseport member loses its accept queue | Preserve kept sockets and drain removed listeners. Prepare resources before publication. |
+| UDP or multiplexed streams consume shared progress resources | Independent admission, finite aggregate quotas and co-load qualification in M8–M10. |
+| A crypto dependency or adapter update invalidates prior measurements | Pin supported builds and rerun ownership, security, interoperability and latency gates on updates. |
 
 ## 6. Known gaps in the current skeleton (be honest)
 
-- TLS is pending M5.
-- `Worker::run` calls `std::terminate()` on an unrecoverable `io_uring_enter`
-  error (supervisor restarts). Intentional but worth revisiting for graceful
-  fail-over.
-- Accept errors such as `-EMFILE` are retried on the next tick (default 50 ms);
-  there is no adaptive backoff or fd-reserve trick yet.
-- The `Listener` slot pool is a fixed 1024 per worker.
-- `ConfigManager::apply` waits for acks while holding its mutex (serialises
-  reloads by design, but a stalled worker blocks the next reload until timeout).
-- The M3 relay measurements are loopback results. Physical-link acceptance is
-  deferred. See [the closeout record](../TODO.md#audit-verification-2026-11-23).
+The [source audit](../TODO.md#m0m5-technical-audit) records implementation gaps and their acceptance owners. Accept errors such as EMFILE currently retry on a tick. An unrecoverable ring-enter error delegates recovery to the supervisor. Production SLOs and representative physical-link results are outstanding. The engineering records in TODO include local successes and failed backend experiments.

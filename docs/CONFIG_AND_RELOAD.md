@@ -39,7 +39,7 @@ protocol = "echo"            # echo | l4 | http1; http2/http3 rejected for now
 max_connections = 5000       # optional, per worker: this listener's share of its pool
 # upstream = "name"          # required for protocol = "l4"; must name an [[upstream]]
 # route = "name"             # optional HTTP/1 route set
-# tls is reserved for M5; the current runtime serves plaintext HTTP/1
+# HTTP/1 listeners may bind a named certificate set with tls.
 
 [[upstream]]                 # hot-reloadable; identity = name
 name = "backends"            # unique
@@ -52,7 +52,7 @@ eject_time_ms = 10000
 
 `[runtime] relay_memory_mib` (default 256, fixed for the process lifetime) is the
 per-worker memory for l4 relay queues; chunks are `buffer_size` bytes and the
-mapping is lazily committed. Validation also rejects an l4 listener without an
+slab uses a lazy virtual mapping. Validation also rejects an l4 listener without an
 existing upstream, duplicate upstream names, unspecified (`0.0.0.0`) or port-0
 backends, and an upstream that contains its own listener's address.
 
@@ -84,6 +84,10 @@ protocol whose pool has capacity 0, or whose explicit `max_connections` exceed
 the pool, is rejected on the control thread with "restart required", before any
 worker is touched.
 
+### Capacity and compatibility
+
+The startup rules above describe the implemented capacity calculation. M5.09 must make effective limits inspectable, reject unenforceable values and distinguish pure validation from checks requiring live resource occupancy. M5.01/M5.02 propose an optional process ceiling (`runtime.max_memory`), per-class initial capacity, soft admission and hard resource limits. A legacy explicit capacity keeps its documented ceiling and restart semantics. An opt-in scalable profile can grow prepared segments within the approved ceiling. Preparing a smaller soft limit affects new admissions. Preparing a hard limit below existing obligations fails without publication. Count old listeners waiting for their last accept/cancel CQEs, offline-prepared segments and generations awaiting retirement. [Resource model](ARCHITECTURE.md#process-memory-budget)
+
 ## 2. What reloads and what does not
 
 | Section                                          | Hot reload | Notes                                                                                                          |
@@ -113,8 +117,10 @@ sequenceDiagram
   W->>W: drop own snapshot reference
   W-->>C: ack.complete(ok)
   C->>C: 7. wait for all acks (reload_ack_timeout_ms)
-  C->>C: 8. retire old snapshot HERE (last reference dies on this thread)
+  C->>C: 8. record publication and ACK outcome, run available retirement
 ```
+
+The sequence above describes current mechanics. The named regression tests below cover specific success and failure paths.
 
 ### Guarantees (and the tests that check them)
 
@@ -135,8 +141,7 @@ sequenceDiagram
 - **Ack timeout.** If a worker does not ack within `reload_ack_timeout_ms`
   (a stalled loop), `apply()` still publishes the new snapshot on the control
   side and reports `acked=false`; the stalled worker converges when it next
-  runs. The old snapshot is retired on the control thread regardless; workers
-  hold their own `shared_ptr`, so this is memory-safe.
+  runs. Control releases its old snapshot reference even if another worker still holds one. The last release can therefore occur on that worker. M5.14 must guarantee bounded control-side retirement.
 - **Partial worker failure.** The only worker-side failure is the per-worker
   listener-pool limit (1024). It is reported via `ReloadAck::failures()` and the
   reload returns an error even though other workers applied the change. Treat
@@ -151,36 +156,63 @@ sequenceDiagram
   touching kept listeners).
 - **Shutdown during reload** is serialised through the same mutex.
 
+### Transaction lifecycle
+
+**Target for M5.04/M5.14 and M6.01–M6.04.** M5 establishes enough reservation, worker handoff and retirement for TLS correctness on its own. M6 extends these guarantees to every component and to the public CLI. The current code can exhaust listener slots after publication, withdraw tickets during preparation, and release the last old snapshot on a worker after an ACK timeout. These are open differences from the target. [Current manager](../src/coring5/runtime/ConfigManager.cpp) · [Worker apply](../src/coring5/runtime/Worker.cpp)
+
+| Stage | Ownership and observable result |
+| --- | --- |
+| Prepare | Control validates config, stable identities and normalized effective component contents. Diff listeners, routes, resolved upstreams, TLS/trust material and static roots. Calculate the peak overlap with active and retiring resources. Reserve per-worker listener slots, fds, process/worker/retirement bytes, return capacity and bounded command slots. Prepare sockets, contexts, tables and commands. Validate prerequisites on every worker before commit, including any required cold thread-local state. Failure disposes only the candidate and preserves the published configuration, service and ticket eligibility. |
+| Commit | Publish one generation using the reserved commands and prepared objects. Each worker swaps in its state at a safe boundary, preserves sockets and compatible resources, cancels removed accepts and arms new ones using reserved capacity or a guaranteed submission continuation. Commit requires no new allocation, bind, open or unreserved resource. Charge bounded installation work to the worker scheduler. |
+| Acknowledge | ACK identifies worker and generation, confirms successful installation, and hands off the prior worker snapshot. New connections, requests on kept connections and multiplexed streams select the worker's applied generation. An already admitted exchange, handshake or dial retains its selected resources until done. A removed listener stops accepting and its admitted work drains under the configured deadlines. An established TLS connection keeps its negotiated security state across request-level route changes. Full ACK requires every targeted worker. Mixed generations are visible between commit and full ACK. |
+| Retire | Control retains a final strong owner. Reclaim only after affected workers can no longer create old pins, queued commands and pins are gone, and kernel-visible resources are quiescent. Handoff by the last worker is bounded. Heavy destruction, key cleansing and backing release occur on control or the documented cold owner. Prove any required thread-local crypto cleanup can satisfy the serving boundary. |
+
+**Transaction admission.** Allow one active mutation and at most one unpublished candidate. The effective profile defines a finite retiring generation count R and byte ceiling in addition to the current generation. Reserve overlap with earlier fully acknowledged generations still pinned by active work. A full count or byte budget rejects preparation before publication. The present TLS implementation limits its catalogue list to four entries. M5.14 includes transitively retained resources, and M5.01 reconciles them into the process ledger. [Generation accounting](ARCHITECTURE.md#process-memory-budget)
+
+**Pending publication.** At the ACK deadline report PENDING and DEGRADED with generation, applied and lagging workers, each worker's applied generation, elapsed ACK wait and last heartbeat. A moving heartbeat with a late ACK and a worker that has stopped reporting receive different diagnostic reasons. Keep new reloads blocked. A repeated command for the same transaction returns its existing outcome. An independent mutation receives BUSY with the active generation. Serialize SIGHUP with CLI reloads. Support a bounded request-identity record for mutating CLI retries and read-only status lookup. Duplicate worker messages and ACKs cannot apply twice, decrement ownership twice or advance another generation. After the bounded retry record expires, a caller with an unknown outcome must inspect generation status before initiating another mutation.
+
+Healthy workers keep serving. A late ACK follows the normal commit-completion path. A permanently stalled worker leaves the generation PENDING and all affected ownership intact. Default recovery is operator-directed drain or supervisor restart. An explicitly configured automatic drain uses a separate operational timeout and defaults to disabled. The admin socket must continue serving status and shutdown throughout. Neither timeout permits reclamation or automatic rollback. [Operator diagnosis](OPERATIONS.md#pending-generations-and-retirement)
+
+**Shutdown.** During prepare, stop admission to the transaction, abandon the candidate and collect reservations after handoff. After publication, retain both generations and drain each worker's actual applied state. During retirement, finish bounded returns and prove I/O quiescence before destruction. If a worker never establishes quiescence, use the supervisor process-exit procedure. Test each transition with delayed workers, successive reloads, partial application and exhausted retirement capacity.
+
 ## 4. Control protocol
 
-`coringctl [--socket PATH] ping|reload|stats|status|shutdown`; one line in, one
+`coringctl [--socket PATH] ping|reload|stats|loop-histograms|status|shutdown`; one line in, one
 response out; `ERR ...` responses give exit status 1.
 
 | Command    | Response                                                                                                     |
 | ---------- | ------------------------------------------------------------------------------------------------------------ |
 | `ping`     | `PONG`                                                                                                       |
-| `status`   | `running workers=N generation=G listeners=L`                                                                 |
-| `reload`   | `OK generation=G listeners_added=A removed=R limits_changed=B upstreams_changed=B acked=B` or `ERR <reason>` |
+| `status`   | `running workers=N generation=G listeners=L tls_generation=T certificate_sets=C`                                                                 |
+| `reload`   | `OK generation=G listeners_added=A removed=R limits_changed=B upstreams_changed=B routes_changed=B acked=B tls_generation=T` or `ERR <reason>` |
+| `loop-histograms` | Per-worker cumulative loop-work buckets for diagnostic deltas. |
 | `stats`    | Prometheus-style text (see OPERATIONS.md)                                                                    |
 | `shutdown` | `OK shutting down`; daemon drains and exits 0                                                                |
 
-Security: socket created mode 0660, `SO_PEERCRED` must match the daemon's euid
-or root, 1 s receive timeout. Known limitation: one client at a time with
-blocking I/O (ROADMAP M2 replaces it with an event-driven server).
+The socket uses mode 0660 and `SO_PEERCRED` authorization for the daemon's effective UID or root. Client I/O is bounded and nonblocking. A reload handler can still wait for ACK on the admin dispatch path. M6.03 adds distinct applied, PENDING, BUSY and rejected outcomes and responsive worker-level status. Scripts should distinguish the currently implemented `OK ... acked=false` from full ACK. [Current CLI](../src/coring5/apps/coringctl/main.cpp)
+
+The M6.03 CLI contract requires a machine-readable outcome for each mutation. An applied result includes the generation and full ACK. `PENDING` includes that generation and lagging workers so the caller can poll `status`. `BUSY` identifies the transaction already in progress. A prepare error reports the validation or reservation reason and the still-serving generation. Preserve existing success and usage behavior for scripts and qualify distinct incomplete and error outcomes before publishing the CLI contract.
 
 ## 5. Prepared resources and M5 TLS
 
-Route sets and upstream specs live in `ConfigSnapshot`. `ConfigManager`
-resolves bindings and prepares upstream tables and static roots before posting
-`ApplyConfig`.
+Inbound HTTP/1 TLS is implemented. A listener selects a named certificate set, control prepares its default and SNI contexts, and the worker pins the resources used by the handshake. Current session tickets rotate periodically and all successful TLS reloads invalidate prior tickets. The current withdrawal path can temporarily pause ticket use if preparation times out. Verified outbound HTTP/1 TLS and policy-aware reuse remain M5-E work. [Current configuration and commands](../CORING5_GUIDE.md#tls-status)
 
-M5 will follow that pattern for TLS. Keep certificate-set metadata and
-listener bindings in config data. Load and validate certificate chains and keys
-on the control thread, then send prepared immutable TLS resources alongside the
-snapshot. Reuse preparation in `--check-config`, which runs before workers
-start. Certificate rotation keeps the listener ID and sockets. Each new TLS
-session takes its certificate catalogue from the worker's current generation.
-Keep TLS resources alive through handshakes and sessions that use them, and
-retire them on the control side after worker handoff and final use. Design this
-for delayed acks and successive reloads. Put TLS schema and policy choices in
-the [M5 checklist](../TODO.md#m50-resolve-scope-and-feasibility) until resolved.
+### Ticket invalidation and migration
+
+The following TOML is **proposed for M6.05**. It is separate from restart-only pool sizing.
+
+~~~toml
+[tls]
+ticket_invalidation = "affected"
+~~~
+
+| Effective setting | Accepted reload | Scope and migration |
+| --- | --- | --- |
+| Omitted or `all` | Invalidate all downstream TLS tickets, including on route-only and no-op reloads. A client can perform a full handshake. | Existing configurations retain the legacy behavior. |
+| `affected` | Revoke only incompatible security scopes. A no-op or route-only reload preserves compatible epochs, keys and resumption. | Recommended for new deployment profiles after qualification. Migrate explicitly, verify the effective mode through status and test resumption on each scope. Treat an uncertain transition conservatively. |
+
+Keep the configuration generation, each effective TLS policy generation and each ticket key epoch independent. Include tenant/service identity, transport protocol, listener and SNI mapping, certificate and private-key identity, effective trust store, client authentication and ALPN in the security comparison. Read actual prepared material so replacement at the same path takes effect. Keep key material out of status, logs and metrics. Unknown compatibility causes revocation of the affected scope. Validate the ticket scope and currently authorized epoch on every resumed handshake. Old sessions cannot issue tickets usable by an incompatible new policy. Periodic key rotation and overlap keep their own schedule.
+
+Provide authenticated global and selective administrative invalidation independently of reload policy, with transaction identity, status and ACK reporting. Serialize this mutation with reload. Only full ACK completes revocation across the daemon. A PENDING report identifies workers still on the old policy. Retain retiring keys and contexts until final ownership release. Established TLS connections keep their negotiated state and drain normally. Emergency connection termination is a separate policy. Scope upstream idle sessions and resumption by upstream trust, identity, protocol and routing eligibility. Keep TCP and QUIC ticket domains separate.
+
+Qualify both settings with independent peers and multiple workers. Exercise omission and explicit migration, no-op and route-only reload, replacement at the same path, trust, client authentication, SNI and ALPN changes, unrelated tenants, rejected cross-policy resumption, retiring issuers, delayed ACK, periodic rotation, explicit global/selective revocation and active traffic. Inspect aggregate outcomes and per-worker status. [Operational evidence](OPERATIONS.md#pending-generations-and-retirement) · [M6.05](../TODO.md#m6-05)

@@ -11,7 +11,9 @@
   - Config format, reload protocol, pools -> `docs/CONFIG_AND_RELOAD.md`
   - Tests, FakeRing, fuzzing, CI -> `docs/TESTING.md`
   - Build, run, metrics, troubleshooting -> `docs/OPERATIONS.md`
-  - Perf methodology -> `docs/BENCHMARKING.md`
+  - Performance profiles, budgets and regression gates -> `docs/PERFORMANCE.md`
+  - Benchmark commands and runner setup -> `docs/BENCHMARKING.md`
+  - Trust boundaries and protocol abuse gates -> `docs/SECURITY.md`
   - Milestones, status, gaps -> `docs/ROADMAP.md`
 - Files >300 lines: grep for headings/symbols first, then read line ranges only (`start_line`/`end_line`).
 - Do NOT modify or create `.md` files in `docs/` or `docs/adr/` unless the user explicitly asks.
@@ -31,7 +33,7 @@
   `gen:32|index:20|kind:5|pool:4|aux:3` (explicit shifts). Stale lookup -> `stale_events`, must stay 0
   for own in-flight ops; stale peer links (Exchange sides, sessions) are normal, handle silently.
 - Inflight (ADR 0003, I2/I3): wrap EVERY submission in `core.counted(queued)`; count at queue time;
-  cancel SQEs, linked timeouts (2 CQEs), SEND_ZC (result + NOTIF) count; multishot drops only on CQE
+  cancel SQEs, linked timeouts (2 CQEs), SEND_ZC (result and any advertised NOTIF) count; multishot drops only on CQE
   without F_MORE; failed queue -> not counted, shed connection. Close: Closing -> counted cancel_fd
   (SQ full -> shutdown(2)) -> wait inflight==0 -> close fd -> Closed -> Worker reaps after the CQE
   batch (never inside own callback). No `on_cqe` in Closing. No polymorphic Connection base; types embed `ConnCore`.
@@ -42,8 +44,8 @@
   bind, resolve DNS and prepare certificate contexts on the control thread before publish. Worker
   apply swaps prepared state, arms accepts, cancels removed listeners, and drops the old snapshot
   ref BEFORE ack. Connections look up config by stable IDs and retain only narrow prepared
-  resources needed across reload. Preserve the sockets of kept listeners. Capacity fixed at
-  startup requires restart to grow.
+  resources needed across reload. Preserve the sockets of kept listeners. Current startup caps require
+  restart to grow. M5 proposes explicitly bounded segmented capacity with a compatible migration.
 - Sans-IO (ADR 0005): parsers/framers (HTTP/1, H2, H3, TLS adapter) take bytes, emit events; no sockets.
   HTTP/1 parser is strict: rejects, never normalizes.
 - Data path (I6, I7, I9): no heap allocation, fixed-capacity pools, shed load (`conns_rejected`), never
@@ -56,11 +58,43 @@
 - Exchange (ADR 0010, Accepted) owns protocol-neutral heads, trailers and two bounded `BodyStream`s.
   Keep queued + claimed <= H, wake on consume/abort/finish, and treat ready-list events as level
   hints. HTTP/1 upstream sockets have a worker-local idle cache. Static files produce response bodies.
-- M5 plans a sans-I/O `TlsSession` and an I/O-facing transport. Budget handshake work, ciphertext
+- M5 has a downstream sans-I/O `TlsSession` and a counted TCP transport. Budget handshake work, ciphertext
   and plaintext storage per worker. Account for library allocations and locks as well as Coring's
   own, including handshakes, resumption, record I/O and teardown. Surface a design blocker if the
   backend cannot meet I7. Keep certificate and ticket generations valid through in-flight handshakes
   and retirement after reload, including ack timeouts. Measure loop stalls before proposing offload.
+
+## Architectural Constraints for M5–M10
+
+- Preserve the C++23, thread-per-core, worker-local, sans-I/O architecture.
+- Preserve explicit ownership and deterministic resource lifetimes.
+- Do not introduce a generic asynchronous runtime or a shared data-path executor.
+- Do not solve scalability problems by merely increasing fixed-size limits.
+- Do not introduce unbounded queues, unbounded per-iteration work, or system heap fallback on the data path.
+- Do not introduce blocking system calls or cross-worker synchronization on the steady-state data path.
+- Do not release or reuse storage while outstanding kernel operations may still reference it.
+- Generation handles do not replace ownership and lifetime guarantees.
+- Preserve admitted connection and stream progress under resource pressure.
+- Reserve sufficient resources for cancellation, draining, shutdown, and reclamation.
+- Keep resource ownership, accounting, admission, and retirement explicit.
+- Prepare expensive resources outside the serving hot path.
+- Keep configuration commit independent of additional fallible resource acquisition.
+- Preserve stable addresses and generation-safe handles during pool growth and shrink.
+- Do not scan entire resource pools on the data path.
+- Qualify external protocol and cryptographic libraries against the complete architectural contract.
+- Include adapters and transitive allocation paths in backend qualification.
+- Do not weaken architectural invariants to make qualification tests pass.
+- Do not introduce custom cryptographic implementations as a workaround for backend limitations.
+- Establish reproducible performance baselines before structural optimizations.
+- Do not introduce speculative abstractions without demonstrated requirements.
+- Prefer small, independently testable architectural changes over repository-wide rewrites.
+- Preserve backward compatibility of documented configuration semantics unless an explicit migration is approved.
+- Preserve historical evidence, including failed experiments and unresolved findings.
+- Do not silently remove tests, weaken assertions, increase timeouts, or relax resource limits to obtain passing results.
+- Do not mark skipped, incomplete, or environmentally blocked tests as successful qualification.
+- Do not mark a milestone complete until all mandatory functional, safety, resource, security, and performance acceptance criteria have passed.
+
+M5.03 is the first runtime implementation. Capture an original comparison where safe and record the earliest safe revision for unavailable baselines. Idle ring waiting is intentional once all locally runnable work is exhausted. Charge indivisible library calls and bounded worker-side handoffs to serving time. Apply the reviewed distinction between implemented, verified, qualified and released in milestone records.
 
 ## Workflow and verification
 - Keep changes surgical and follow `.clang-tidy` and `clang-format`. Keep `CORING5_WERROR=ON`.

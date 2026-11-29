@@ -66,6 +66,10 @@ public:
     return uint64_t{1} << (kBuckets - 1);
   }
 
+  [[nodiscard]] uint64_t bucket_count(std::size_t bucket) const noexcept {
+    return get(buckets_[bucket]);
+  }
+
 private:
   std::array<Counter, kBuckets> buckets_{};
 };
@@ -109,5 +113,9 @@ struct alignas(64) WorkerMetrics {
 
 // Prometheus-style text, aggregated over all shards.
 [[nodiscard]] std::string render_metrics(std::span<const WorkerMetrics> shards);
+
+// Raw, independently sampled counters, keyed by worker shard index.
+[[nodiscard]] std::string
+render_loop_histograms(std::span<const WorkerMetrics> shards);
 
 } // namespace Coring5

@@ -1,8 +1,6 @@
 # Benchmarking plan
 
-**Status: nothing here has been run.** No performance numbers exist for
-Coring5 and none are claimed anywhere in these docs. This file defines how to
-produce trustworthy ones. Build with the `coring5-release` preset (LTO).
+This guide covers runner setup, tools and example workloads. Coring has recorded TCP loopback, HTTP/1 and bounded TLS measurements. Use the approved profile for acceptance thresholds and archive the actual command, fingerprint and samples with each run. [Performance contract](PERFORMANCE.md) · [Historical measurements](../TODO.md#audit-verification-2026-11-23)
 
 ## 1. Environment (most noise comes from here)
 
@@ -41,8 +39,7 @@ produce trustworthy ones. Build with the `coring5-release` preset (LTO).
   p99.9, p99.99, max from an HDR histogram measured by the **external**
   generator — never the proxy's own metrics (its `loop_ns` log2 histogram is a
   diagnostic for loop stalls only).
-* 30 s warm-up (discarded), ≥ 120 s measured, ≥ 5 repetitions, report median
-  and range; fail the comparison if run-to-run variance exceeds a few percent.
+* The historical proposed profile used a 30 s warm-up, 120 s measured and five repetitions. Record the selected durations, sample adequacy and acceptable variation before a qualification run.
 * **Baselines under identical constraints:** nginx, HAProxy, Envoy with the same
   core count, pinning, `reuseport`, TLS settings, logging off. Direct-to-backend
   is the floor. Equivalent configuration matters more than the tool.
@@ -50,8 +47,7 @@ produce trustworthy ones. Build with the `coring5-release` preset (LTO).
   * protocol: H1 keep-alive; H1 `Connection: close` (accept/close rate); H2; H3; TCP; UDP
   * payload: 0 B, 1 KB, 64 KB, 1 MB, static 10 MB file
   * connections: 1, 100, 10k; 100k idle + 1k active
-  * cores: 1, 2, 4, 8, 16 — efficiency = T_N / (N × T_1); a reasonable gate is
-    ≥ 90% up to one NUMA node's physical cores
+  * cores: 1, 2, 4, 8, 16 — report efficiency as T_N / (N × T_1) and compare against the approved topology-specific gate
   * TLS: off; full handshake; resumption
   * upstream latency: 0 ms and a slow backend (e.g. 5 ms)
 
@@ -64,8 +60,8 @@ produce trustworthy ones. Build with the `coring5-release` preset (LTO).
 | `io_uring_enter` per request; CQEs per enter | `perf trace`, `coring_cqes_total / coring_loop_iterations_total` | Shows batching; should be well < 1 syscall/request under load |
 | Involuntary context switches, CPU migrations | `pidstat -w`, `perf sched` | ≈ 0 on pinned workers |
 | p99 / p99.9 / p99.99 | wrk2 / h2load | Headline latency |
-| Loop stall | `coring_loop_ns_p999_upper_bound_max` (+ `perf record` around worst iterations) | Finds the cause of tail latency; set a budget (e.g. < 200 µs) |
-| RSS per idle connection at 100k | `smaps_rollup` | Validates the provided-buffer design (target < 10 KB, unmeasured) |
+| Loop stall | `coring_loop_ns_p999_upper_bound_max` (+ `perf record` around worst iterations) | Diagnostic bucket bound. Correlate with phase and per-call traces on the target profile. |
+| RSS per idle connection at 100k | `smaps_rollup` | Compare incremental and absolute RSS with the approved density baseline |
 | Heap allocations per request | count `operator new` or `heaptrack` | Should be 0 on the hot path; assert in a test |
 | Page faults, L3 misses per request | `perf stat` | Cold pools, bad layout |
 | SQ-full, CQ overflow, `-ENOBUFS` | `sq_full_total`, `cq_overflow_total`, `nobufs_total` | Capacity-planning signals |
@@ -96,17 +92,13 @@ All the `coring_*` counters come from `coringctl stats`.
 
 1. Loop-stall histogram, then `perf record` around the worst iterations.
 2. TLS handshakes inline on the loop.
-3. Snapshot destruction on a worker (should not happen: old snapshots retire on the control thread — verify).
+3. Last snapshot release on a worker after an ACK timeout. Trace the releasing thread and the destruction cost across retirement.
 4. Page faults from lazily touched memory, or `munmap`.
-5. Logging on the loop (move to the writer thread).
+5. Per-request logging costs at the handoff to the existing access-log writer.
 6. Timer-wheel bursts (many deadlines expiring in the same tick).
 7. A worker sharing an SMT sibling or an IRQ core.
 8. CQ overflow (kernel falls back to a slower overflow list).
 
 ## 7. Regression gating
 
-* Per commit: microbenchmarks gated on **instruction counts** (±5%, more stable
-  than time) and a small e2e smoke for sanity only.
-* Nightly on a dedicated runner: the full matrix with stored time series and
-  the environment fingerprint; alert on throughput drops or p99.9 rises beyond
-  the measured noise band.
+Compare instruction counts, throughput and latency on the pinned runner against the recorded baseline and preregistered tolerances. Use fast smoke tests for engineering feedback. Use repeatable target runs for the acceptance decision. [Regression rules](PERFORMANCE.md#metrics-and-regression-decisions)

@@ -528,6 +528,38 @@ TEST(OpenSslWorkerArena, DeferredForeignFreeKeepsRetiredArenaReusable) {
   EXPECT_TRUE(*stopped);
 }
 
+TEST(OpenSslWorkerArena, GrowingReallocExhaustionPreservesDataAndCharge) {
+  {
+    auto control = test_tls_control_scope();
+    ASSERT_TRUE(control);
+  }
+  ASSERT_TRUE(start_openssl_worker(0));
+  constexpr std::size_t mib = 1024 * 1024;
+  auto *held = static_cast<unsigned char *>(OPENSSL_malloc(mib));
+  ASSERT_NE(held, nullptr);
+  held[0] = 42;
+  held[mib - 1] = 76;
+  // The 2 MiB worker arena can't hold the original and replacement together.
+  auto *replacement = OPENSSL_realloc(held, mib + mib / 2);
+  EXPECT_EQ(replacement, nullptr);
+  if (replacement == nullptr) {
+    EXPECT_EQ(held[0], 42);
+    EXPECT_EQ(held[mib - 1], 76);
+    OPENSSL_free(held);
+  } else {
+    OPENSSL_free(replacement);
+  }
+
+  // Reuse the original extent. OpenSSL may have allocated error state beside
+  // it while reporting the realloc failure, splitting the available space.
+  replacement = OPENSSL_malloc(mib);
+  EXPECT_NE(replacement, nullptr);
+  OPENSSL_free(replacement);
+  auto stopped = stop_openssl_worker();
+  ASSERT_TRUE(stopped);
+  EXPECT_TRUE(*stopped);
+}
+
 TEST_F(WorkerTlsRingTest, HandshakeTimeoutRetainsSlotThroughLateReceive) {
   const auto recv = queued(OpKind::Recv, client);
   expire_handshake();

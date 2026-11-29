@@ -235,6 +235,9 @@ std::string ControlServer::execute(std::string_view cmd) {
   if (cmd == "stats" && handlers_.stats) {
     return handlers_.stats();
   }
+  if (cmd == "loop-histograms" && handlers_.loop_histograms) {
+    return handlers_.loop_histograms();
+  }
   if (cmd == "status" && handlers_.status) {
     return handlers_.status();
   }

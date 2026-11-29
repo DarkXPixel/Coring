@@ -7,7 +7,7 @@
   and silently dropped if the kernel rejects it; `SEND_ZC`, `splice`, buffer
   rings and multishot recv are recorded in `RingCaps`.
 - liburing ≥ 2.4, a C++23 compiler (GCC 14+/Clang 18+ expected; developed on
-  GCC 16), CMake ≥ 3.25, Ninja, GoogleTest, toml++. (Legacy targets also need Boost.)
+  GCC 16), CMake ≥ 3.25, Ninja, GoogleTest, toml++ and OpenSSL 3.0 or newer for the current TCP TLS build. (Legacy targets also need Boost.)
 - **`io_uring` must be permitted.** It is blocked by:
   - Docker's default seccomp profile (use a profile that allows
     `io_uring_setup/enter/register`),
@@ -26,7 +26,7 @@ cmake --preset coring5-release && cmake --build --preset coring5-release
 ```
 
 Presets: `coring5-debug`, `coring5-release`, `coring5-asan`, `coring5-tsan`,
-`coring5-fuzz` (clang). `-DCORING5_WERROR=OFF` relaxes warnings-as-errors.
+`coring5-fuzz` (clang). Keep `CORING5_WERROR=ON`.
 `-DCORING_BUILD_LEGACY=OFF` (set by these presets) skips the Coring4 targets and
 the Boost dependency.
 
@@ -44,7 +44,7 @@ prints the error, exit 1). Exit codes: 0 clean shutdown, 1 start-up error, 2 usa
 | `SIGHUP`            | reload config (same path as `coringctl reload`; result is logged to stderr)                             |
 | `SIGTERM`, `SIGINT` | graceful shutdown: stop accepting, drain connections up to `runtime.drain_timeout_ms`, then force-close |
 
-`coringctl --socket PATH ping|status|reload|stats|shutdown` (default socket
+`coringctl --socket PATH ping|status|reload|stats|loop-histograms|shutdown` (default socket
 `/run/coring/control.sock`).
 
 ### systemd
@@ -52,8 +52,7 @@ prints the error, exit 1). Exit codes: 0 clean shutdown, 1 start-up error, 2 usa
 `deploy/coringd.service` runs `--check-config` in `ExecStartPre`, reloads with
 `SIGHUP`, drops to user `coring`, keeps only `CAP_NET_BIND_SERVICE`, sets
 `LimitNOFILE=1048576` and `LimitMEMLOCK=infinity`, and enables the usual
-sandboxing. Adjust `LimitNOFILE` to your connection budget
-(≈ `workers × max_connections_per_worker`, ×2 once upstream connections exist).
+sandboxing. Size `LimitNOFILE` for client and upstream fds, worker listeners and rings, idle upstreams, control sockets, files, overlapping reload generations and the progress reserve. Count both legs of an active TCP relay.
 Do not add a seccomp filter that blocks `io_uring_*`.
 
 ### Sizing
@@ -91,8 +90,7 @@ atomics; scraping does not perturb the data path).
 | `coring_loop_ns_p999_upper_bound_max`                                           | gauge         | Worst worker's loop-iteration p99.9 (power-of-two bucket upper bound, ns)                                               |
 | `coring_workers`                                                                | gauge         | Worker count                                                                                                            |
 
-`config_generation` is per worker internally and surfaced as `generation=` in
-`coringctl status`.
+The worker metric shard records its applied `config_generation`. The current `coringctl status` reads `generation=` from the manager's published snapshot. Per-worker applied generations and ACK lag are M6.03 diagnostics. [Daemon status](../src/coring5/runtime/Daemon.cpp)
 
 ## 5. Troubleshooting
 
@@ -101,7 +99,7 @@ atomics; scraping does not perturb the data path).
 | Start-up error mentioning io_uring / errno 1                         | Seccomp or `kernel.io_uring_disabled` (see §1)                                                        |
 | `worker N: cannot pin to cpu X`                                      | `cpus` lists a cpu outside the process affinity mask / cgroup cpuset                                  |
 | `listener 'x' (addr): cannot bind (errno 98)`                        | Address in use by a process **without** `SO_REUSEPORT` (all coring workers share the port through it) |
-| `coringctl: connect …: Permission denied`                            | Control socket is 0660; run as the daemon's user/group, or root                                       |
+| `coringctl: connect …: Permission denied`                            | Control socket is 0660; use the daemon's effective UID or root and check filesystem permissions                                       |
 | Reload returns `ERR the [runtime] section changed: restart required` | By design; restart, or revert the `[runtime]` edit                                                    |
 | Reload returns `acked=false`                                         | A worker did not ack within `reload_ack_timeout_ms`; check loop stalls (`loop_ns_p999…`)              |
 | `connections_rejected_total` climbing                                | Pool exhausted (see sizing)                                                                           |
@@ -115,3 +113,52 @@ to `[runtime]` or a new binary: restart (connections are drained up to
 `drain_timeout_ms` first). Zero-downtime binary upgrade (passing listener fds to
 the new process over `SCM_RIGHTS`) is a future item; it matters because closing
 an `SO_REUSEPORT` group member drops that socket's accept queue.
+
+## Resource and scheduling metrics
+
+**Current inspection.** Use `coringctl status`, `stats` and `loop-histograms` on the configured Unix socket. The `stats` command exports aggregate connection, buffer, SQ/CQ pressure, relay and upstream counters. The `loop-histograms` command exports cumulative log2 bucket counts and accept counts per worker. Compare two snapshots over the same measurement window, preserving restarts. A bucket upper bound cannot establish request latency. Inspect process data independently on the host. [Current renderer](../src/coring5/obs/Metrics.cpp)
+
+~~~sh
+pid=$(systemctl show --property=MainPID --value coringd.service)
+cat "/proc/$pid/smaps_rollup" "/proc/$pid/limits" "/proc/$pid/cgroup"
+ls -1 "/proc/$pid/fd" | wc -l
+coringctl --socket /run/coring/control.sock status
+coringctl --socket /run/coring/control.sock stats
+coringctl --socket /run/coring/control.sock loop-histograms
+~~~
+
+Use the actual service PID, cgroup v2 mount and relative cgroup path. Read `memory.current`, `memory.events`, `memory.high` and `memory.max` there and at constrained ancestors. Check CPU affinity, allowed NUMA nodes, fd/memlock allowances and actual ring capabilities. Group usage can include siblings or other processes and reclaimable pages.
+
+**Planned Prometheus families for M5.01, M5.07 and M5.08.** Retain the existing metric names and units. Use process totals and separately scoped worker/resource-class views. Fix the sets of phase, protocol, reason and resource-class labels. Use configured worker indices within the effective cap. Keep source addresses, CIDs, arbitrary upstream names, transaction IDs and generations out of labels. Expose generation numbers and heartbeat ages as values.
+
+| Family | Type and interpretation |
+| --- | --- |
+| `coring_memory_reserved_bytes`, `coring_memory_committed_bytes`, `coring_memory_used_bytes` | Gauges for authorized credits, successfully prepared and charged backing, and occupied backing. Partition by owner/class and report totals without summing duplicate views. |
+| `coring_memory_rss_bytes`, `coring_memory_cgroup_current_bytes` | Observed process RSS and current cgroup usage, with the measured scope identified. An unavailable cgroup observation has an explicit unsupported status. |
+| `coring_memory_budget_bytes`, `coring_memory_budget_available_bytes` | Effective internal ceiling and credit available for ordinary new admissions after commitments and protected capacity. |
+| `coring_memory_progress_reserve_bytes`, `coring_memory_retired_bytes` | Protected capacity and uniquely charged backing still held exclusively for retirement. Show shared pins and other transitive obligations separately in retirement inspection. |
+| `coring_memory_admission_rejected_total`, `coring_memory_allocation_failed_total` | Differentiate a policy rejection before admission from a failed preparation or charged allocation. Use finite reason codes. |
+| `coring_memory_pool_growth_total`, `coring_memory_pool_shrink_total`, `coring_memory_pressure_events_total` | Count successful segment installs/removals and pressure transitions. Correlate with requested class, failures, current bytes and high/low watermarks. |
+| `coring_worker_iteration_duration_seconds`, `coring_worker_phase_duration_seconds` | Histograms for active iteration service and individual phases. Include indivisible calls and incidental preemption. Measure intentional idle event waiting separately and retain whole-loop wall time in traces. |
+| `coring_worker_ready_queue_depth`, `coring_worker_cqe_backlog`, `coring_worker_deferred_free_backlog` | Gauges for outstanding class-specific ready items, unread CQEs and pending releases. Observe kernel overflow counters alongside the CQ gauge. |
+| `coring_worker_budget_exhausted_total`, `coring_worker_admission_throttled_total` | Counters by bounded phase or reason, including work continued on a later iteration and new admission deferred or rejected. |
+| `coring_worker_timer_lateness_seconds` | Histogram of actual dispatch time minus scheduled deadline. Keep the maximum in the run record. |
+
+**Diagnosing overload.** Record offered load and current/peak/retiring commitments per class before changing settings. High reservations with low use can indicate preparation overlap or idle cache pressure. A large total free extent split into small pieces can prevent a required contiguous allocation. Rising RSS or cgroup usage needs independent host and kernel attribution. Distinguish EMFILE/ENFILE, SQ/CQ pressure, ENOBUFS, handshake saturation, busy upstreams and stream/flow exhaustion from global budget exhaustion. Check progress-reserve availability, ready queue depth, timer lateness, per-phase service and admitted peers while admission is throttled. Trim eligible idle resources and allow hysteresis to reopen admission. A worker with rising tails and little backlog needs per-call and off-CPU attribution. [Ledger and scheduling](ARCHITECTURE.md#process-memory-budget)
+
+## Pending generations and retirement
+
+Today reload can report OK with acked=false and status can show the published generation. This records a timed-out wait, while individual workers may still apply. Current status cannot prove per-worker convergence or final reclamation. With the M6 contract, status reports PENDING and DEGRADED plus the transaction, applied/lagging worker sets, worker generations, ACK ages, heartbeats, retirement count/bytes and reasons. Keep the Unix control path available to poll status and request shutdown.
+
+1. Identify the published generation, current transaction and each applied generation. Check last heartbeat, ring progress, timer lateness and ACK age to distinguish delayed work from a stalled worker. Record timestamps, reason-specific events and transaction outcome.
+2. Keep healthy workers serving. Reuse the transaction identity to inspect an existing request. A different reload is busy while publication is PENDING. A late ACK completes normally. No automatic rollback takes place.
+3. Inspect current, prepared and retiring counts, charged/transitively pinned bytes, oldest generation, pin owners, outstanding I/O and idle sessions awaiting invalidation. Full ACK can precede final retirement of active work. Wait for final owners and kernel borrows before reclaiming resources.
+4. If the worker stays stalled, the operator selects a safe drain or supervised restart. Automatic drain is an explicit disabled-by-default option with its own operational timeout. If orderly drain cannot prove quiescence, capture status and diagnostics and terminate the process through the supervisor without an unsafe destructor pass. A heartbeat or ACK timeout does not prove kernel quiescence.
+
+**Ticket operations in M6.05.** Inspect effective all/affected mode, policy generation, key epoch, affected scope count, reason for invalidation and per-worker acknowledgement. Use bounded counters for attempted, rejected, pending and completed invalidations, failures by reason, and compatible/rejected resumption. Publish identity details only through authenticated status and events. Legacy omission uses all. After qualification, select affected explicitly on new deployments and verify route-only resumption, same-path replacement and independent key rotation on multiple workers. Global/selective administrative revocation uses the same acknowledgement boundary. Established sessions drain separately. [Migration contract](CONFIG_AND_RELOAD.md#ticket-invalidation-and-migration)
+
+## TLS diagnostics and deployment qualification
+
+Record executable and loaded library/provider build IDs, configuration, allocator mode, worker count and instrumentation coverage. Attribute full and resumed handshakes, records, KeyUpdate, validation, alerts, failures, shutdown and reload separately. For shared objects collect owner, lifecycle, stacks, lock mode, counts, actual waiting and impact on application and worker tails. For retained bytes, reconcile allocations with certificate, provider, library-context and thread teardown, deferred foreign frees and final unmapping across cycles. Retain positive controls, lost-event counts and paths the probes cannot observe. Compare uninstrumented timing under the same load.
+
+For M5.13 run the approved two-hop mixed profile on the target system, exercise rotation and overload, and archive effective resource limits, application results, raw histograms and acceptance decisions. The earlier loopback harness and policy scan are engineering evidence. M10.04 additionally requires all nine HTTP pairings, simultaneous TCP/UDP and all HTTP protocols, and the seven-day per-profile resource, latency, reload and recovery series. Investigate unexplained growth before sign-off. [Reproducible profiles](PERFORMANCE.md) · [TLS qualification checks](../TODO.md#deployment-qualification)

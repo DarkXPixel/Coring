@@ -104,4 +104,18 @@ std::string render_metrics(std::span<const WorkerMetrics> shards) {
   return out;
 }
 
+std::string render_loop_histograms(std::span<const WorkerMetrics> shards) {
+  auto out = std::format("loop-histograms-v1 {} {}\n", shards.size(),
+                         Log2Histogram::kBuckets);
+  for (std::size_t i = 0; i < shards.size(); ++i) {
+    const auto &shard = shards[i];
+    out += std::format("{} {}", i, get(shard.accepts));
+    for (std::size_t bucket = 0; bucket < Log2Histogram::kBuckets; ++bucket) {
+      out += std::format(" {}", shard.loop_ns.bucket_count(bucket));
+    }
+    out += '\n';
+  }
+  return out;
+}
+
 } // namespace Coring5

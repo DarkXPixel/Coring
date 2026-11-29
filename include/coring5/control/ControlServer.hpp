@@ -2,7 +2,7 @@
 
 // Unix-socket admin interface. One line in, one response out:
 //
-//   ping | reload | stats | status | shutdown
+//   ping | reload | stats | loop-histograms | status | shutdown
 //
 // Security: socket mode 0660 + SO_PEERCRED check (same uid as the daemon, or
 // root). A dedicated poll loop multiplexes bounded nonblocking clients.
@@ -17,9 +17,10 @@
 namespace Coring5 {
 
 struct ControlHandlers {
-  std::function<std::string()> reload; // returns a one-line report
-  std::function<std::string()> stats;  // Prometheus text
-  std::function<std::string()> status; // one-line status
+  std::function<std::string()> reload;          // returns a one-line report
+  std::function<std::string()> stats;           // Prometheus text
+  std::function<std::string()> loop_histograms; // raw worker counters
+  std::function<std::string()> status;          // one-line status
   std::function<void()> shutdown;
 };
 

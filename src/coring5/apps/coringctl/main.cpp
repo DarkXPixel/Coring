@@ -1,5 +1,5 @@
 // coringctl: talks to coringd's control socket.
-//   coringctl [--socket PATH] ping|reload|stats|status|shutdown
+//   coringctl [--socket PATH] ping|reload|stats|loop-histograms|status|shutdown
 
 #include <cstdio>
 #include <cstring>
@@ -24,9 +24,9 @@ int main(int argc, char **argv) {
     }
   }
   if (command.empty()) {
-    std::fputs(
-        "usage: coringctl [--socket PATH] ping|reload|stats|status|shutdown\n",
-        stderr);
+    std::fputs("usage: coringctl [--socket PATH] "
+               "ping|reload|stats|loop-histograms|status|shutdown\n",
+               stderr);
     return 2;
   }
 

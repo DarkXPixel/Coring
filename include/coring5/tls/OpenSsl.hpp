@@ -45,6 +45,10 @@ private:
   bool attached_;
 };
 
+#ifdef CORING5_M5_ARENA_AUDIT
+void audit_openssl_providers(const char *stage) noexcept;
+#endif
+
 // Prepare and bind fixed-size backing storage on the issuing worker thread.
 // Stop after its final backend has been destroyed. A false result value means
 // live allocations remain after thread teardown and must pin the arena.

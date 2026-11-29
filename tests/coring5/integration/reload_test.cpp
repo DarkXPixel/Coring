@@ -8,7 +8,9 @@
 #include <format>
 #include <future>
 #include <openssl/ssl.h>
+#include <ranges>
 #include <thread>
+#include <vector>
 
 using namespace Coring5;
 using namespace Coring5::testing;
@@ -27,6 +29,49 @@ bool echoes(uint16_t port) {
   Client c(port);
   return c.connected() && c.send_all("ping") && c.recv_n(4) == "ping";
 }
+
+int connect_tls(SSL *ssl) {
+  for (;;) {
+    errno = 0;
+    const int result = SSL_connect(ssl);
+    if (result == 1 || errno != EINTR) {
+      return result;
+    }
+    const int error = SSL_get_error(ssl, result);
+    if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE) {
+      return result;
+    }
+  }
+}
+
+// Fill the actual arena without invoking libcrypto's error reporter from the
+// test driver. Even blocks too small for the initial chunk size are consumed.
+class ControlArenaPressure {
+public:
+  ControlArenaPressure() {
+    CRYPTO_malloc_fn allocate = nullptr;
+    CRYPTO_get_mem_functions(&allocate, nullptr, &release_);
+    for (std::size_t chunk = 1U << 20; chunk != 0; chunk /= 2) {
+      while (auto *block = allocate(chunk, nullptr, 0)) {
+        blocks_.push_back(block);
+        bytes_ += chunk;
+      }
+    }
+  }
+  ControlArenaPressure(const ControlArenaPressure &) = delete;
+  ControlArenaPressure &operator=(const ControlArenaPressure &) = delete;
+  ~ControlArenaPressure() {
+    for (auto *block : blocks_ | std::views::reverse) {
+      release_(block, nullptr, 0);
+    }
+  }
+  [[nodiscard]] std::size_t bytes() const { return bytes_; }
+
+private:
+  CRYPTO_free_fn release_{nullptr};
+  std::vector<void *> blocks_;
+  std::size_t bytes_{0};
+};
 } // namespace
 
 TEST(Reload, AddsAndRemovesListenersWithoutRestart) {
@@ -283,7 +328,7 @@ location = [{path="/", action="respond", body="serving"}]
                                                 SSL_free};
   ASSERT_TRUE(ssl);
   ASSERT_EQ(SSL_set_fd(ssl.get(), fd.get()), 1);
-  ASSERT_EQ(SSL_connect(ssl.get()), 1);
+  ASSERT_EQ(connect_tls(ssl.get()), 1);
 
   ASSERT_EQ(stack.reload(plaintext + routes), "");
   check_plaintext();
@@ -334,6 +379,31 @@ name = "edge"
   ASSERT_EQ(stack.start(config(path(pems[0]))), "");
   const auto before = stack.config->current();
   const auto endpoint = before->listeners.front().endpoint;
+  const auto replacement_config = config(path(pems[1]));
+  // The admin thread can attach with no OpenSSL error state. Run the rejected
+  // reload on a fresh thread while every control-arena free block is held.
+  std::thread cold_reload([&] {
+    auto control = OpenSslControlScope::acquire();
+    ASSERT_TRUE(control);
+    const auto capacity = [&] {
+      ControlArenaPressure pressure;
+      return pressure.bytes();
+    }();
+    ASSERT_GT(capacity, 0U);
+    {
+      ControlArenaPressure pressure;
+      ASSERT_EQ(pressure.bytes(), capacity);
+      EXPECT_EQ(
+          stack.reload(replacement_config),
+          "certificate_set 'edge' default: OpenSSL control arena exhausted");
+      EXPECT_EQ(stack.config->current(), before);
+    }
+    ControlArenaPressure recovered;
+    EXPECT_EQ(recovered.bytes(), capacity);
+  });
+  cold_reload.join();
+  ASSERT_FALSE(::testing::Test::HasFatalFailure());
+  EXPECT_EQ(stack.port(), endpoint.port());
   auto control = OpenSslControlScope::acquire();
   ASSERT_TRUE(control);
   const std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context{
@@ -341,9 +411,35 @@ name = "edge"
   ASSERT_TRUE(context);
   SSL_CTX_set_session_cache_mode(context.get(), SSL_SESS_CACHE_CLIENT);
 
+  const auto request = [](SSL *ssl) {
+    constexpr std::string_view bytes =
+        "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    ASSERT_EQ(SSL_write(ssl, bytes.data(), bytes.size()), bytes.size());
+    std::array<char, 256> response{};
+    std::size_t size = 0;
+    std::string_view received;
+    do {
+      ASSERT_LT(size, response.size());
+      int n;
+      do {
+        n = SSL_read(ssl, response.data() + size, response.size() - size);
+      } while (n < 0 && errno == EINTR &&
+               SSL_get_error(ssl, n) == SSL_ERROR_WANT_READ);
+      ASSERT_GT(n, 0);
+      size += n;
+      received = {response.data(), size};
+    } while (!received.ends_with("\r\n\r\nserving"));
+    EXPECT_TRUE(received.starts_with("HTTP/1.1 200"));
+  };
+  FdOwner kept_fd;
+  auto close_client = [](SSL *ssl) {
+    SSL_set_shutdown(ssl, SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN);
+    SSL_free(ssl);
+  };
+  std::unique_ptr<SSL, decltype(close_client)> kept_ssl{nullptr, close_client};
   using Session = std::unique_ptr<SSL_SESSION, decltype(&SSL_SESSION_free)>;
   const auto connect = [&](SSL_SESSION *session, bool reused, long serial,
-                           Session *issued) {
+                           Session *issued, bool keep_open = false) {
     FdOwner fd(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
     ASSERT_TRUE(fd.valid());
     const timeval timeout{.tv_sec = 1, .tv_usec = 0};
@@ -351,8 +447,8 @@ name = "edge"
                            sizeof(timeout)),
               0);
     ASSERT_EQ(::connect(fd.get(), endpoint.sa(), endpoint.len), 0);
-    const std::unique_ptr<SSL, decltype(&SSL_free)> ssl{SSL_new(context.get()),
-                                                        SSL_free};
+    std::unique_ptr<SSL, decltype(close_client)> ssl{SSL_new(context.get()),
+                                                    close_client};
     ASSERT_TRUE(ssl);
     ASSERT_EQ(SSL_set_fd(ssl.get(), fd.get()), 1);
     if (session) {
@@ -360,36 +456,51 @@ name = "edge"
       ASSERT_TRUE(offer);
       ASSERT_EQ(SSL_set_session(ssl.get(), offer.get()), 1);
     }
-    ASSERT_EQ(SSL_connect(ssl.get()), 1);
+    ASSERT_EQ(connect_tls(ssl.get()), 1);
     EXPECT_EQ(SSL_session_reused(ssl.get()), reused);
     const auto *peer = SSL_get0_peer_certificate(ssl.get());
     ASSERT_NE(peer, nullptr);
     EXPECT_EQ(ASN1_INTEGER_get(X509_get0_serialNumber(peer)), serial);
-    constexpr std::string_view request =
-        "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
-    ASSERT_EQ(SSL_write(ssl.get(), request.data(), request.size()),
-              request.size());
-    std::array<char, 256> response{};
-    int n;
-    do {
-      n = SSL_read(ssl.get(), response.data(), response.size());
-    } while (n < 0 && errno == EINTR &&
-             SSL_get_error(ssl.get(), n) == SSL_ERROR_WANT_READ);
-    ASSERT_GT(n, 0);
-    EXPECT_TRUE(
-        std::string_view(response.data(), n).starts_with("HTTP/1.1 200"));
+    ASSERT_NO_FATAL_FAILURE(request(ssl.get()));
     if (issued) {
       issued->reset(SSL_get1_session(ssl.get()));
       ASSERT_TRUE(*issued);
       EXPECT_EQ(SSL_SESSION_has_ticket(issued->get()), 1);
     }
-    SSL_set_shutdown(ssl.get(), SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN);
+    if (keep_open) {
+      kept_fd = std::move(fd);
+      kept_ssl = std::move(ssl);
+    }
   };
 
   Session first{nullptr, SSL_SESSION_free};
-  ASSERT_NO_FATAL_FAILURE(connect(nullptr, false, 1, &first));
+  ASSERT_NO_FATAL_FAILURE(connect(nullptr, false, 1, &first, true));
   EXPECT_FALSE(
       stack.reload(config("/nonexistent/coring-ticket-test.pem")).empty());
+  ASSERT_NO_FATAL_FAILURE(connect(first.get(), true, 1, nullptr));
+
+  // On a warmed thread the allocation actually reaches the libcrypto error
+  // reporter, during both reload and ticket rotation.
+  std::size_t warm_capacity = 0;
+  {
+    ControlArenaPressure pressure;
+    warm_capacity = pressure.bytes();
+    ASSERT_GT(warm_capacity, 0U);
+    EXPECT_EQ(
+        stack.reload(replacement_config),
+        "certificate_set 'edge' default: OpenSSL control arena exhausted");
+    EXPECT_EQ(stack.config->current(), before);
+    auto failed = stack.config->rotate_tickets(Clock::now() + 1h);
+    ASSERT_FALSE(failed);
+    EXPECT_EQ(failed.error(),
+              "TLS ticket keys: OpenSSL control arena exhausted");
+  }
+  {
+    ControlArenaPressure recovered;
+    EXPECT_EQ(recovered.bytes(), warm_capacity);
+  }
+  ASSERT_NO_FATAL_FAILURE(request(kept_ssl.get()));
+  ASSERT_NO_FATAL_FAILURE(connect(nullptr, false, 1, nullptr));
   ASSERT_NO_FATAL_FAILURE(connect(first.get(), true, 1, nullptr));
 
   // Post the next ticket ring without waiting for its ack, then apply the
@@ -398,7 +509,8 @@ name = "edge"
   ASSERT_TRUE(rotation);
   ASSERT_TRUE(*rotation);
   EXPECT_EQ(stack.config->current(), before);
-  ASSERT_EQ(stack.reload(config(path(pems[1]))), "");
+  ASSERT_EQ(stack.reload(replacement_config), "");
+  EXPECT_EQ(stack.config->current()->generation, before->generation + 1);
   EXPECT_EQ(stack.config->current()->listeners.front().id,
             before->listeners.front().id);
   ASSERT_EQ(stack.port(), endpoint.port());

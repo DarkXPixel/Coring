@@ -9,12 +9,21 @@ unprivileged loopback listeners and a private control socket.
 An HTTP/1 listener with a `tls` binding serves HTTPS with TLS 1.3. It selects
 HTTP/1.1 when the client offers it, accepts an absent ALPN extension, and
 rejects offers that exclude HTTP/1.1. Omit `tls` on plaintext listeners.
-TLS 1.3 session tickets support resumption across workers for the same
-listener and SNI name. Tickets expire after one hour. Keys rotate hourly
-without a config reload, with an additional hour to renew valid tickets from
-the previous key. A successful config reload invalidates existing tickets on
-all TLS listeners. Clients with invalid or expired tickets perform a full
-handshake. Early data is disabled.
+Coring uses the linked OpenSSL's defaults for TLS 1.3 cipher suites and
+groups, with automatic OpenSSL config loading disabled. The TOML schema
+exposes certificate and capacity settings. TLS version, ALPN, cipher suites,
+groups and ticket policy have no TOML overrides. Client certificate
+authentication, stateful session caching and early data are disabled.
+
+TLS 1.3 session tickets are automatic on TLS listeners. Workers share
+rotating keys, and each ticket is scoped to the stable listener ID and the
+exact SNI offer (ASCII case-insensitive, with a distinct scope for absent
+SNI). Tickets expire after one hour. Keys issue for one hour and can decrypt
+for one more hour to renew still-valid tickets. Coring encrypts tickets with
+AES-256-CBC and authenticates them with HMAC-SHA-256. A successful config
+reload, including a route-only reload, invalidates existing tickets on all
+TLS listeners. Clients with invalid or expired tickets perform a full
+handshake, while established connections keep their negotiated TLS state.
 
 ```toml
 [runtime]
@@ -40,7 +49,8 @@ key_file = "/etc/coring/www-key.pem"
 Each set requires a default PEM certificate chain and matching unencrypted
 private key. Put the leaf first in the chain. Optional SNI entries match exact
 DNS names without regard to ASCII case. Absent or unmatched SNI uses the
-default. Relative file paths resolve from the daemon's working directory.
+default. HTTP Host routing is independent of SNI certificate selection.
+Relative file paths resolve from the daemon's working directory.
 `coringd --check-config` loads every declared pair.
 
 Reload reopens the PEM files and keeps the sockets of retained listeners.
@@ -56,14 +66,26 @@ Set the restart-only `[runtime] tls_sessions_per_worker` to 1–64 within the
 startup HTTP/1 pool capacity. The default is 0, which disallows TLS listeners.
 To enable TLS by reload from a configuration with no HTTP/1 listeners, size
 `[runtime.pools].http1` at startup. Each worker shares one TLS pool across its
-TLS listeners and reserves it on first enable. The provisional OpenSSL budget
-is 256 KiB per slot plus 2 MiB per TLS worker. Each slot also reserves 32 KiB
-of ciphertext output, 16 KiB each for plaintext writes and ciphertext sends,
-and at least 32 KiB of ciphertext input. The input reservation grows to fit
-`[runtime] buffer_size`. HTTPS accepts shed load when the slots or arenas
-are exhausted. Handshake and close-alert waits use
+TLS listeners and reserves it on first enable. OpenSSL reserves 256 KiB
+per slot plus 2 MiB per TLS worker and a separate 16 MiB control budget.
+Each slot also reserves 32 KiB of ciphertext output, 16 KiB each for
+plaintext writes and ciphertext sends, and at least 32 KiB of ciphertext
+input. The input reservation grows to fit `[runtime] buffer_size`. Each
+TLS worker also reserves a shared 16 KiB plaintext read scratch buffer.
+HTTPS accepts shed load when the slots or worker arenas are exhausted.
+Handshake and close-alert waits use
 `[limits] header_timeout_ms`. Ciphertext write stalls use
 `[limits] idle_timeout_ms`.
+
+The bounded OpenSSL 4.1.0 loopback run exercised 32 TLS slots per worker
+with 16 KiB receives. That profile reserves a 10 MiB OpenSSL arena and
+3,162,112 bytes of transport buffers per worker, plus slot metadata and
+the rest of the worker pools. Keep the checked-in deployment at zero
+TLS slots pending qualification of the production build. The local run
+observed shared libcrypto locks and retained worker arena blocks after
+retirement. The follow-up exhaustion check verified that a full control
+arena rejects the reload and keeps the current HTTPS service available.
+[M5.1 qualification results](TODO.md#bounded-openssl-qualification-run-2026-11-25) · [Control-arena exhaustion check](TODO.md#control-arena-exhaustion-on-reload)
 
 Removing the last TLS binding on a worker starts a drain bounded by
 `[runtime] drain_timeout_ms`. Existing sessions can continue until that
@@ -109,6 +131,23 @@ python3 tools/exchange_model.py
 ```
 
 The executables are under `$out/release/src/coring5/`. Release uses LTO. The sanitizer and fuzz presets disable it. The Coring5 warning policy enables `-Werror` on production targets and selected test targets. To treat warnings as errors on all CMake targets, add `-DCMAKE_COMPILE_WARNING_AS_ERROR=ON`. Set `--parallel` to fit available memory. `ctest -L unit` includes the FakeRing suite and `ctest -L uring` selects real-ring tests. Check the summary for skipped tests even if CTest exits successfully.
+
+### Focused M5 checks
+
+With `out` and `run_log` from above, run the TLS gate independently of the
+full test suite.
+
+```bash
+run_log "$out/config-m5.log" cmake --preset coring5-debug -B "$out/debug" \
+  -DCORING5_BUILD_TESTS=ON -DCORING5_WERROR=ON -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+run_log "$out/build-m5.log" cmake --build "$out/debug" --parallel 4 --target \
+  coringd coringctl coring5_unit_tls_ticket coring5_unit_worker_fake \
+  coring5_unit_config coring5_it_reload
+run_log "$out/test-m5.log" ctest --test-dir "$out/debug" \
+  -R '^(TlsTickets|Worker.*Tls.*|WorkerRingTest|OpenSslWorkerArena|Config|Reload)\.' \
+  --no-tests=error --output-on-failure --timeout 15
+run_log "$out/layering-m5.log" python3 tools/check_layering.py
+```
 
 ### Sanitizers and fuzzing
 
@@ -230,6 +269,195 @@ The expected responses are 200 with the inline body, 302 with `Location: /`, a H
 `coringd --config FILE [--control PATH] [--check-config]` requires a config path. `--check-config` validates TOML, configuration relationships and PEM material before binding listeners, opening static roots, or opening the log sink. A successful check prints `configuration OK`. Start the daemon to verify operating-system resources and permissions. The default control socket for both binaries is `/run/coring/control.sock`. Give the daemon a writable parent directory and each instance a distinct path. The Unix socket has mode 0660. The server also checks peer credentials and accepts the daemon user or root.
 
 `coringctl [--socket PATH] ping|status|stats|reload|shutdown` sends one command. `status` reports workers, generation and listener count. `stats` prints aggregated counters and gauges, including access-log and trailer metrics. `shutdown` acknowledges the stop request. Wait for the process to exit to confirm the drain and log flush have finished.
+
+## Run a local HTTPS service
+
+Use the Debug binaries from the focused M5 build above. Run this Bash block
+with an available loopback port of 18443. It generates a two-day test CA and
+two P-256 server certificates in a private directory. Pass the CA to the local
+clients explicitly so certificate and hostname verification stay enabled.
+
+```bash
+(
+set -euo pipefail
+umask 077
+bin="$out/debug/src/coring5"
+demo=$(mktemp -d /tmp/coring5-https.XXXXXX)
+cfg="$demo/coring.toml"
+sock="$demo/control.sock"
+ctl() { "$bin/coringctl" --socket "$sock" "$@"; }
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 2 \
+  -subj '/CN=Coring local test CA' -addext 'basicConstraints=critical,CA:TRUE' \
+  -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+  -keyout "$demo/ca.key" -out "$demo/ca.pem"
+for host in coring.test www.coring.test; do
+  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
+    -subj "/CN=$host" -addext "subjectAltName=DNS:$host" \
+    -addext 'extendedKeyUsage=serverAuth' \
+    -keyout "$demo/$host.key" -out "$demo/$host.csr"
+  openssl x509 -req -in "$demo/$host.csr" -copy_extensions copy \
+    -CA "$demo/ca.pem" -CAkey "$demo/ca.key" -days 2 -out "$demo/$host.pem"
+done
+cat >"$cfg" <<EOF
+[runtime]
+workers = 1
+max_connections_per_worker = 128
+tls_sessions_per_worker = 16
+buffer_count = 256
+relay_memory_mib = 16
+
+[[listener]]
+name = "https"
+address = "127.0.0.1:18443"
+protocol = "http1"
+tls = "edge"
+route = "web"
+
+[[certificate_set]]
+name = "edge"
+cert_file = "$demo/coring.test.pem"
+key_file = "$demo/coring.test.key"
+
+[[certificate_set.sni]]
+name = "www.coring.test"
+cert_file = "$demo/www.coring.test.pem"
+key_file = "$demo/www.coring.test.key"
+
+[[route_set]]
+name = "web"
+[[route_set.vhost]]
+default = true
+[[route_set.vhost.location]]
+path = "/"
+action = "respond"
+body = "hello over TLS"
+EOF
+"$bin/coringd" --config "$cfg" --check-config
+"$bin/coringd" --config "$cfg" --control "$sock" >"$demo/daemon.log" 2>&1 &
+daemon_pid=$!
+trap 'kill -TERM "$daemon_pid" 2>/dev/null || true; wait "$daemon_pid" || true' EXIT
+for attempt in {1..50}; do
+  if ctl ping 2>/dev/null; then break; fi
+  sleep .1
+done
+ctl status
+curl --fail --silent --show-error --noproxy '*' --max-time 5 \
+  --cacert "$demo/ca.pem" --resolve www.coring.test:18443:127.0.0.1 \
+  https://www.coring.test:18443/
+printf '\n'
+
+client=(-connect 127.0.0.1:18443 -servername www.coring.test
+  -verify_hostname www.coring.test -CAfile "$demo/ca.pem" -verify_return_error
+  -tls1_3 -alpn http/1.1 -ign_eof)
+request() { printf 'GET / HTTP/1.1\r\nHost: www.coring.test\r\nConnection: close\r\n\r\n'; }
+request | timeout 5 openssl s_client "${client[@]}" -sess_out "$demo/session.pem" \
+  >"$demo/full.log" 2>&1
+request | timeout 5 openssl s_client "${client[@]}" -sess_in "$demo/session.pem" \
+  >"$demo/resumed.log" 2>&1
+grep -E 'New, TLSv1.3|Reused, TLSv1.3|ALPN protocol|Verify return code' \
+  "$demo/full.log" "$demo/resumed.log"
+ctl shutdown
+wait "$daemon_pid"
+trap - EXIT
+printf 'Demo logs and local test credentials are in %s\n' "$demo"
+)
+```
+
+The first connection should report `New, TLSv1.3` with ALPN `http/1.1`.
+The second should report `Reused, TLSv1.3`. The HTTP response gives the
+client time to receive the post-handshake ticket before closing. If
+`testssl.sh` is installed, run it before `ctl shutdown` with the test CA
+in the scanner's trust inputs. The scanner flags the example leaf's
+missing revocation URL. The M5.5 scan used a private CA with a signed CRL
+served on loopback. [Bounded TLS policy scan](TODO.md#bounded-tls-policy-scan)
+
+On 2026-11-25, this demo passed with OpenSSL 4.1.0, as did all 34 focused
+CTest cases, including seven real-ring cases, with zero skips. Two live
+workers kept their listener sockets and an established HTTPS connection
+through certificate rotation and rejection of a mismatched key. Across
+1,872 full handshakes, failures were zero. The short Release loopback run
+with client TCP_NODELAY enabled measured medians of 1,543 full and 1,789
+resumed handshakes/s per worker core. The subsequent testssl.sh 3.2.5
+scan passed the TLS 1.3 policy checks. [M5.5 acceptance results and workload](TODO.md#m55-record-milestone-acceptance)
+
+M5 handshakes stay inline on the worker. The measured
+`coring_loop_ns_p999_upper_bound_max` of 2,097,152 ns (2.10 ms) is the
+regression reference for that loopback workload. Production still needs
+an agreed stall budget, representative measurements and M5.1 allocator and
+provider qualification. Reconsider a helper thread if the deployment
+exceeds its budget and profiles attribute the stalls to handshake work.
+kTLS stays optional and unimplemented. [Stall-budget decision](TODO.md#stall-budget-decision)
+
+### Mixed HTTPS and OpenSSL audit smoke
+
+Run from the repository root in Bash with Python 3.11 or newer, OpenSSL
+CLI, a C compiler and binutils. Use a fresh scratch directory and the
+`run_log` function from [Build and test under /tmp](#build-and-test-under-tmp).
+The second build enables arena diagnostics for the audit. The timing
+trial uses the first build.
+
+```bash
+out=$(mktemp -d /tmp/coring5-m5.XXXXXX)
+run_log "$out/config.log" cmake --preset coring5-debug -B "$out/debug" \
+  -DCORING5_BUILD_TESTS=ON -DCORING5_WERROR=ON -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+run_log "$out/build.log" cmake --build "$out/debug" --parallel 4 --target \
+  coringd coringctl
+run_log "$out/audit-config.log" cmake --preset coring5-debug -B "$out/diagnostic" \
+  -DCORING5_BUILD_TESTS=ON -DCORING5_WERROR=ON -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+  -DCORING5_M5_ARENA_AUDIT=ON
+run_log "$out/audit-build.log" cmake --build "$out/diagnostic" --parallel 4 --target \
+  coringd coringctl coring5_unit_worker_fake coring5_it_reload coring5_unit_tls_ticket
+M5_BIN="$out/debug/src/coring5" run_log "$out/mixed.log" \
+  timeout --kill-after=8s 30s bash tools/m5_mixed_run.sh smoke "$out/mixed"
+audit_status=0
+M5_AUDIT_BUILD="$out/diagnostic" run_log "$out/audit.log" \
+  timeout --kill-after=10s 35s bash tools/m5_audit.sh \
+  "$out/mixed/profile.json" "$out/audit" || audit_status=$?
+printf 'Artifacts in %s (audit exit %s)\n' "$out" "$audit_status"
+test "$audit_status" -eq 0
+```
+
+The timing smoke uses two workers and requests both 1 KiB and 64 KiB
+static responses. It warms up for one second, then offers 20 full and
+20 explicitly resumed connections/s and 80 requests/s over eight
+established connections for three seconds. It checks the CA, hostname,
+TLS version, ALPN, reuse, the HTTP status and body digest, both TLS close
+alerts, and full daemon drain. The audit replays the same TOML, CA and
+responses at lower rates. It exits nonzero while required coverage is
+missing or a criterion fails. Read `audit/audit.json` for the recorded
+blockers, `audit/locks.log` for object addresses and module-relative PCs,
+and `audit/live/daemon.log` for raw arena events.
+
+Use `coringctl --socket "$sock" loop-histograms` to read the current
+per-worker counters. The `loop-histograms-v1` header declares the worker
+and bucket counts. Rows contain the zero-based worker index, cumulative
+accepts and 48 noncumulative bucket counts since process start, one
+count per bucket. Scrapes read the single-writer shards sequentially.
+The runner records the time bracket for each boundary scrape, subtracts
+like buckets and requires a nonempty window on every worker. It reports
+the maximum window p99.9 and the cumulative in-load
+`coring_loop_ns_p999_upper_bound_max` separately. The window measures
+worker loop work, including scheduling delays.
+
+Both runners take a profile and an empty output directory. The mixed
+runner accepts a TOML profile or a captured `profile.json`. Set
+`M5_CONFIG` or `config` for custom profiles. Supply `address` (numeric
+listener IP), `port`, `hostname`, `ca`, `workers`,
+`buffers_per_worker`, `keep_connections`, `warmup_seconds`,
+`measure_seconds`, `timeout_seconds`, `start_timeout_seconds`,
+`drain_timeout_seconds` and `launch_slack_seconds`. Set the `full`,
+`resumed` and `keepalive` rates and in-flight limits under `[rates]`
+and `[concurrency]`. Each `[[responses]]` entry gives `path`, `bytes`,
+`sha256` and an integer `weight`, with weights totaling 100. Optional
+`daemon_affinity`, `stall_limit_ns` and `mapped_artifacts` control
+process placement, both stall comparisons and equality with the captured
+ELF identity manifest. The audit accepts `diagnostic_overrides` for
+a diagnostic manifest and rates, `expected_providers` for name/version
+checks, and `M5_AUDIT_LIVE_TIMEOUT_SECONDS` for its live run deadline.
+The custom runner uses a local generator and a fixed pool of established
+connections. A profile with `qualification = true` fails while off-host
+coordination, measured KeyUpdate, connection replenishment and release
+provider attestation remain unavailable. [Production gates](TODO.md#qualification-checks-and-pass-criteria)
 
 ## Configuration reference
 

@@ -1,5 +1,9 @@
 #include "coring5/runtime/Daemon.hpp"
 
+#ifdef CORING5_M5_ARENA_AUDIT
+#include "coring5/tls/OpenSsl.hpp"
+#endif
+
 #include <cstring>
 #include <format>
 #include <new>
@@ -63,12 +67,20 @@ std::expected<void, std::string> Daemon::start() {
     return std::unexpected(applied.error());
   }
 
+#ifdef CORING5_M5_ARENA_AUDIT
+  if (!config_->current()->certificate_sets.empty()) {
+    audit_openssl_providers("prepared");
+  }
+#endif
   control_ = std::make_unique<ControlServer>(
       opts_.control_socket,
-      ControlHandlers{.reload = [this] { return reload(); },
-                      .stats = [this] { return stats(); },
-                      .status = [this] { return status(); },
-                      .shutdown = [this] { request_stop(); }});
+      ControlHandlers{
+          .reload = [this] { return reload(); },
+          .stats = [this] { return stats(); },
+          .loop_histograms =
+              [this] { return render_loop_histograms(workers_.metrics()); },
+          .status = [this] { return status(); },
+          .shutdown = [this] { request_stop(); }});
   if (auto err = control_->start(); !err.empty()) {
     (void)stop();
     return std::unexpected(err);
@@ -101,6 +113,11 @@ std::expected<bool, std::string> Daemon::rotate_tickets() {
 }
 
 std::string Daemon::stats() const {
+#ifdef CORING5_M5_ARENA_AUDIT
+  if (!config_->current()->certificate_sets.empty()) {
+    audit_openssl_providers("stats");
+  }
+#endif
   return render_metrics(workers_.metrics()) +
          std::format("coring_access_log_sink_errno {}\n",
                      access_writer_ ? access_writer_->error() : 0);

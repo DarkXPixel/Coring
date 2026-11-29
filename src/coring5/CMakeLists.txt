@@ -60,6 +60,11 @@ coring5_module(http SOURCES http/BodyStream.cpp http/Exchange.cpp
 coring5_module(tls SOURCES tls/OpenSsl.cpp tls/OpenSslAllocator.cpp
                     tls/TlsBuffers.cpp tls/TlsSession.cpp DEPS base)
 target_link_libraries(coring5_tls PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+option(CORING5_M5_ARENA_AUDIT "Collect diagnostic TLS arena events" OFF)
+if(CORING5_M5_ARENA_AUDIT)
+  target_compile_definitions(coring5_tls PRIVATE CORING5_M5_ARENA_AUDIT)
+endif()
+
 
 # ---- io_uring layer ------------------------------------------------------------
 coring5_module(io
@@ -97,6 +102,9 @@ coring5_module(runtime
     runtime/ConfigManager.cpp runtime/Daemon.cpp runtime/TlsConfig.cpp
   DEPS handlers io net upstream http proto_l4 proto_http1conn proto_http2 proto_http3 control config obs tls
   SYSTEM_DEPS Threads::Threads)
+if(CORING5_M5_ARENA_AUDIT)
+  target_compile_definitions(coring5_runtime PRIVATE CORING5_M5_ARENA_AUDIT)
+endif()
 
 # ---- applications ----------------------------------------------------------------
 add_executable(coringd apps/coringd/main.cpp)

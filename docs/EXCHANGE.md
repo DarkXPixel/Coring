@@ -1,6 +1,6 @@
 ## Quick Reference (TL;DR)
 
-- Status: `BodyStream` implemented (`include/coring5/http/BodyStream.hpp`); `Exchange`, trailers, ready list not yet.
+- M4 implements BodyStream, Exchange, trailers and the worker ready list for HTTP/1. M7.01 generalizes endpoint dispatch and metadata ownership.
 - `Exchange` = one request/response pair on one worker; pooled slot addressed by `Handle` (I4).
 - Sides: Ingress (client-facing; produces request, consumes response) and Responder (egress session, `Respond`/`Redirect`, `FileReader`).
 - Streams: `ReqStream` I->R, `ResStream` R->I; each has exactly one producer and one consumer.
@@ -19,12 +19,7 @@
 
 # Exchange, BodyStream and trailers — M4.1 design specification
 
-**Status: DESIGN, partly implemented.** `BodyStream` (section 3) is implemented
-in `include/coring5/http/BodyStream.hpp` with unit tests; the `Exchange` state
-machine (section 4), trailer validation (section 5) and everything else here is
-not. This is the normative specification the `http` module (ADR 0010 §7) is
-being written against, the first deliverable of M4.1. It refines ADR 0010 §3 (which stays
-`PROPOSED`) and changes none of ADR 0003/0005/0006/0009.
+**M4 implementation record.** ADR 0010 was accepted. The original state-machine and credit model below documents the HTTP/1 foundation. The next contract specifies the work for independent endpoints and cross-protocol semantics. [M4 closeout](../TODO.md#m0m4-closeout) · [M7.01 target](#protocol-independent-exchange)
 
 Evidence labels used below:
 
@@ -199,8 +194,11 @@ Decisions the implementation made that the sections above leave open:
   block itself, its storage and validation stay with the `Exchange` (section 5).
 * The byte queue is `mem/ChunkQueue` (moved from `proto/l4`, where it was
   `RelayQueue`, so that `http` need not depend on a protocol module).
-* **Not implemented:** `Exchange`, header/trailer blocks, the ready list,
-  deadlines, metrics counters, any pool-aware claim.
+* M4 implements `Exchange`, its worker-local ready list, session deadlines and
+  HTTP/1 trailer handling. `BodyStream::claim` grants byte credit. Acquiring
+  backing can still fail on push. M7.01 must give retained metadata explicit
+  owners and make endpoint progress independent of the HTTP/1 connection.
+  [Exchange pool](../include/coring5/http/ExchangePool.hpp) · [M7.01](../TODO.md#m7-01)
 
 ## 4. Exchange state machine
 
@@ -279,12 +277,7 @@ counts `conns_rejected`-style shedding, and no Exchange is created.
   to `ConnPools`; no virtual calls. A `Handle` whose generation no longer
   matches is skipped silently: stale peer links are normal here and are not
   counted in `stale_events` (I4).
-* **Loop consequence [code]:** `Worker::run` currently always calls
-  `submit_and_wait(1)`. With a non-empty ready list it must use a
-  non-blocking submit, otherwise leftover events would sit until the next CQE
-  or the 50 ms tick.
-* Handlers never call into the other side directly; they only touch the shared
-  Exchange and raise events (ADR 0010 §3.5, no re-entrancy).
+* **Worker progress.** Local Exchange or TLS readiness selects non-waiting ring submission today. The generalized scheduler must also recognize runnable upstream endpoints and multiplexed streams. [Worker](../src/coring5/runtime/Worker.cpp)
 
 ### 4.5 Deadlines (I9)
 
@@ -388,8 +381,9 @@ backend relies on request trailers.
 
 ## 6. Exchange pool and ownership (what is decided)
 
-* One `HandlePool<Exchange>` per worker, fixed capacity (I7); sizing key and
-  head-block layout are deferred (section 9).
+* The current worker creates one fixed `ExchangePool` with its HTTP/1 slot
+  capacity. M7.01 gives active exchanges and streams a separate budget and
+  charges retained heads and trailers to their owner. [Worker initialization](../src/coring5/runtime/Worker.cpp)
 * Each side stores `Handle`s of the Exchange; the Exchange stores `ConnRef`
   +stream-slot references to its sides. Either side can die first.
 * The Exchange issues no SQEs (ADR 0010 §3.5); in-flight operations belong to
@@ -466,6 +460,8 @@ All in the sans-IO `http` module, no ring (so they run in the sandbox):
 
 ## 9. Open questions (deliberately not decided here)
 
+This table preserves the original M4 design questions. The implemented H1 policies are recorded in the milestone closeout. The M7 contract below governs pending cross-protocol work.
+
 | # | Question | Decide in |
 |---|---|---|
 | 1 | `ChunkPool` exhaustion: shed at `push` (default here) versus pool-aware `claim` with a pool waiter list; per-class reservations | M4.2 (with the pool partition) |
@@ -487,3 +483,32 @@ All in the sans-IO `http` module, no ring (so they run in the sandbox):
 * Real gRPC or chunked-trailer traffic needs something the drop/reject classes
   forbid: the classes are data and may change, the *direction asymmetry* of 5.3
   may not without a new security review.
+
+## Protocol-independent Exchange
+
+**M7.01 target.** The implemented HTTP/1 worker drives an Exchange from its ingress connection. The responder lends response field spans and some trailer storage. M7.01 makes the lifetime of one request/response pair independent of either session's staging, connection slot or protocol responder. Keep L4 relay outside this interface. [Shipped Exchange](../include/coring5/http/Exchange.hpp) · [Worker dispatch](../src/coring5/runtime/Worker.cpp)
+
+| Owner | Lifetime and progress |
+| --- | --- |
+| Worker-local session | Owns transport, fd, counted I/O, compression context and the wire stream table. A generation-checked internal handle identifies a session or stream. Store wire IDs separately with validated protocol width, including all 62 QUIC stream-ID bits. An identifier from one connection is meaningful only with that connection. |
+| Exchange | Owns the request/response metadata, two bounded BodyStreams, and downstream/upstream endpoint attachments. Store heads and trailers in charged Exchange storage or pin immutable backing until consumption. A decoder's scratch span ends at its documented callback boundary. Reserve metadata and stream credit independently of connection admission. |
+| Each endpoint | Can become runnable on data, credit, headers, cancellation, EOS or a deadline without a CQE from its peer. Keep at most a bounded, coalesced ready entry per owner. Re-read the level state when scheduled, then continue within its worker budget. |
+| Pool and close path | Reclaim after both endpoints detach and all asynchronous borrowers release their pins. Hold any directly submitted body bytes through their terminal send/notification. Cancelling one stream releases its credit, metadata and deadlines. Retire a shared upstream session only for a connection-level error, incompatible policy, GOAWAY/drain or transport closure. |
+
+Propagate end-of-stream exactly once per direction, with trailers delivered after the last body byte. Model half-close where the protocol supports it. An early final response can end request production while its response continues. On error, classify source, direction, scope and whether final headers were committed. Produce the allowed HTTP error before commitment, or abort/reset the affected stream after commitment. Release both sides' blocked waiters. Reserve retries for requests that meet the configured replay and transmission policy. H1 byte-stream resynchronization and connection-close rules apply only to H1.
+
+Backpressure follows actual downstream consumption in each direction. Maintain queued plus claimed bytes within the high watermark. In H2/H3, return connection and stream flow credit for consumed bytes in bounded batches. Keep fair progress among unrelated streams and apply bounded queue/deadline policy to a saturated upstream. Key reusable multiplexed sessions by backend identity, effective route eligibility, protocol/ALPN and trust policy. New requests cannot claim an incompatible retired session. [HTTP/2 consumption API](https://nghttp2.org/documentation/nghttp2_session_consume.html) · [QUIC stream identifiers](https://www.rfc-editor.org/rfc/rfc9000.html#section-2.1)
+
+### HTTP semantic normalization
+
+Validate at ingress before producing protocol-neutral metadata. Coring's strict H1 parser rejects ambiguous syntax. Translation serializes validated semantics using the destination protocol's framing.
+
+| Subject | Required behavior and shared fixture |
+| --- | --- |
+| Framing and lengths | Reject conflicting or malformed Content-Length and ambiguous Transfer-Encoding at the boundary. Enforce the declared length through EOS, including short/excess bodies. Decode H1 transfer framing before producing DATA, generate one valid H1 framing on output, and enforce no-content responses and HEAD semantics. |
+| Fields and authority | Validate field names, values, sizes and counts. Strip H1 hop-by-hop fields and every nominated Connection option on forwarding. Reject prohibited fields in H2/H3, enforce the permitted TE trailers case, and validate pseudo-header order, uniqueness, required fields and direction. Resolve Host and :authority to one routing authority and reject incompatible values. |
+| Trailers | Validate trailer names and budgets in both directions. Retain the documented request-trailer policy and client willingness on H1 responses. Decide permissible H1 trailer framing before committing its final head. Preserve accepted trailers through H2/H3 EOS. |
+| Responses and cancellation | Preserve supported informational responses and one final response. Test Expect/continue, early final heads, cancellation in each direction before and after commitment, independent stream failure, stalled consumers and connection-level error fan-out. |
+| CONNECT and Upgrade | Retain the current generic CONNECT rejection and the validated H1 WebSocket switch. An unsupported translation has a deterministic protocol outcome. A connection-specific Upgrade or 101 cannot be forwarded as an ordinary multiplexed stream response. |
+
+Use one table of semantic fixtures for H1.1, H2 and H3 ingress and egress. For each release pairing assert normalized metadata, wire-visible status or rejection, body bytes, trailers, EOS, scope of cancellation, credit and terminal resource counts. Include malformed framing and translation ambiguities as defensive regressions. [HTTP semantics](https://www.rfc-editor.org/rfc/rfc9110.html) · [HTTP/1.1 framing](https://www.rfc-editor.org/rfc/rfc9112.html) · [HTTP/2](https://www.rfc-editor.org/rfc/rfc9113.html) · [HTTP/3](https://www.rfc-editor.org/rfc/rfc9114.html)

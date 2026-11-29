@@ -5,15 +5,15 @@
 - Modules: `base`, `mem` (`HandlePool`, `Region`, `ChunkPool`, `ChunkQueue`), `config`, `obs`, `http` (`BodyStream`), `io`, `net`, `proto/{http1,l4,http1conn,http2,http3}`, `upstream`, `control`, `runtime`.
 - Kernel-free modules (testable anywhere): `base`, `mem`, `config`, `http`, `proto/http1`, `upstream`.
 - Threads: control thread (signalfd, ConfigManager, ControlServer) + N workers; edges: `Mailbox`, `ReloadAck`, metric shards.
-- Worker: `init()` (pin, Ring, BufferRing, TimerWheel, pools, arm mailbox+tick) then `run()` loop: submit_and_wait, reap CQEs, timers, reap_closed, `publish()`, metrics.
+- Worker: `init()` (pin, Ring, BufferRing, TimerWheel, pools, arm mailbox+tick) then a loop that selects non-waiting submission when local Exchange/TLS work is ready, reaps CQEs, advances timers, services ready work, reaps closed owners and publishes buffers.
 - Dispatch: switch on `OpTag::kind()`, then `OpTag::pool()` into static `ConnPool<T>`; no virtual calls.
 - `OpTag` = gen:32|index:20|kind:5|pool:4|aux:3; aux: `kAuxConnection`/`kAuxWorker`/`kAuxPeer`.
 - Conn lifecycle: Active -> Draining -> Closing -> Closed -> reaped. Types embed `ConnCore core`; concept `ConnectionType` (`start`, `on_cqe`, `on_timer`, `on_drain`).
-- Conn types: `EchoConn`, `L4Conn`, `Http1Conn`, `Http2Conn`, `Http3Conn`; pool capacities derived from config.
-- Memory: no data-path allocation; fixed pools; provided-buffer slab; `BufferRing::Lease` move-only; intrusive `TimerNode`.
+- Conn types: `EchoConn`, `L4Conn`, `Http1Conn`, `Http2Conn` and `Http3Conn` placeholders. Serving listeners currently support echo, L4 TCP and HTTP/1.
+- I7 requires zero system-heap fallback while serving. Current pools are fixed at startup. M5.02 adds prepared segments under a resource ceiling. Provided-buffer leases are move-only and timers are intrusive.
 - Errors: `Result<T>=std::expected<T,Error{Errc,sys}>`; cold paths use `std::string`; `terminate` only on `io_uring_enter` failure in `Worker::run`.
 - Backpressure (I6): bounded queue per direction, `limits.queue_high/low_watermark`; ENOBUFS = retry/shed; half-close flush then `shutdown(SHUT_WR)`.
-- Protocols are sans-IO; HTTP/1 parser strict (rejects). H2=nghttp2 (M8), H3=ngtcp2+nghttp3 (M10), TLS=OpenSSL memory BIOs (M5).
+- HTTP/1 uses a strict sans-I/O parser. Downstream TLS uses OpenSSL with custom bounded BIOs. M8 selects nghttp2 and M10 selects ngtcp2 and nghttp3, subject to the qualification gates below.
 - Metrics: `WorkerMetrics` incl. `stale_events` (must be 0), `conns_rejected`, `sq_full`, `cq_overflow`, `loop_ns`.
 - Control socket: 0660, `SO_PEERCRED`.
 - Sections: 2 layering, 3 threads, 4 worker loop/OpTag/lifecycle, 5 memory, 6 errors, 7 data path, 8 protocols, 9 observability, 10 security.
@@ -50,6 +50,7 @@ flowchart TD
   handlers --> upstream
   proto_l4 --> io
   proto_l4 --> net
+  net --> tls
   net --> io
   net --> upstream
   io --> mem
@@ -74,12 +75,12 @@ flowchart TD
 | `obs`                                           | Per-worker metric shards, histograms, SPSC ring, access-log record                  | no                            |
 | `http`                                          | Sans-I/O `Exchange`, bounded `BodyStream`s, and protocol-neutral handler logic      | **no** (testable anywhere) |
 | `io`                                            | `Ring`, `BufferRing`, `OpTag`, `TimerWheel`, `ConnCore`, `ConnPool<T>`, `IoContext` | yes                           |
-| `net`                                           | Listening sockets (control thread); `UpstreamDialer` (worker: pick + connect + retry) | `UpstreamDialer` only         |
+| `net`                                           | Listener sockets, `UpstreamDialer`, TLS TCP transport and the idle upstream cache   | transport and dialer via `io`         |
 | `proto/http1`, `proto/http1session`              | Sans-I/O HTTP/1 parsing, framing, serialization and server session                 | no                            |
 | `proto/l4`                                      | `EchoConn` (reference), `L4Conn` (TCP relay, M3; queues are `mem/ChunkQueue`); UDP relay (M9)     | via `io`                      |
 | `proto/http1conn`, `proto/http2`, `proto/http3` | `Http1Conn` drives the HTTP/1 session and handlers. HTTP/2 and HTTP/3 are stubs.    | via `io`                      |
 | `upstream`                                      | `UpstreamPool`: backend pick, passive health, reload epochs (M3)                    | no                            |
-| `tls`                                           | Interface-only today. M5 adds the sans-I/O OpenSSL adapter.                         | no                            |
+| `tls`                                           | Implemented downstream sans-I/O OpenSSL adapter, bounded BIOs and session tickets.                         | no                            |
 | `handlers`                                      | Static-file root preparation and pinned-root access                                 | via `io`                      |
 | `control`                                       | Unix-socket admin server                                                            | no                            |
 | `runtime`                                       | `Worker`, `WorkerGroup`, `Mailbox`, `ConfigManager`, `Daemon`                       | via `io`                      |
@@ -104,9 +105,7 @@ ConfigManager: parse, validate,          HandlePool<Connection>, HandlePool<List
 - **Workers share nothing mutable.** Cross-thread edges: the mailbox
   (control→worker, cold), `ReloadAck` (worker→control), and metric shards
   (single writer per shard, relaxed atomics, read by the control thread).
-- **All fallible work happens on the control thread** (invariant I5): parsing,
-  validation, DNS (future), certificate loading (future), `socket/bind/listen`.
-  A worker's `ApplyConfig` handler cannot fail halfway.
+- **I5 requires infallible publication.** Config, socket binding, backend resolution and certificates are prepared before publish. The current listener-slot allocation after publication is a confirmed gap tracked in M5.04.
 - **Startup is two-phase.** `WorkerGroup::start()` creates each `Worker` _on its
   own thread_ (invariant I1), waits for every `init()` result, and only then
   releases all workers to run. If any worker fails (pin, ring, buffer ring) all
@@ -124,7 +123,7 @@ ConfigManager: parse, validate,          HandlePool<Connection>, HandlePool<List
 init():  pin(cpu) → Ring::create → BufferRing::create → TimerWheel → pools
          → arm mailbox poll (multishot) + tick (timeout)
 run():   loop:
-           submit_and_wait(1)
+           ready Exchange/TLS work → submit_nowait(), otherwise submit_and_wait(1)
            ctx.now = now()
            reap CQEs → dispatch (by OpTag kind)
            timers.advance(now) → Connection::handle_timer
@@ -140,6 +139,23 @@ Dispatch is one switch on `OpTag::kind()`; connection CQEs then switch on
 `HandlePool::get(handle)` and calls `T::on_cqe` directly (no virtual calls).
 A failed lookup increments `stale_events`, which must stay at 0 (see
 INVARIANTS.md).
+
+### Bounded cooperative scheduling
+
+M5.07 extends today's Exchange budget and local TLS readiness test to the whole worker. Classify all time on the owner thread. **Serving** includes admissions, failure paths, protocol and allocator calls, CQEs and bounded handoffs. **Idle event waiting** may enter the kernel to wait after submitting pending work and checking all locally runnable sources. **Cold initialization** occurs before admission and can warm thread-affine state. **Configuration preparation** reserves, builds and validates outside serving. **Retirement** moves expensive destruction off the worker after its pins and kernel borrows end. Work performed inside a serving iteration counts against that iteration regardless of its origin.
+
+| Work class | Unit and continuation | Saturation and progress rule |
+| --- | --- | --- |
+| Control and prepared handoffs | Commands or segment installs, bounded inbox and cursor | Reserve space for stop, ACK and returns. Refuse new preparation before delivery capacity runs out. |
+| CQEs, SQ submission and provided buffers | CQEs per batch, SQEs per submission, returned IDs per publication | Advance only consumed CQEs. Preserve backlog and retry enter/flush on recoverable pressure. Submit required cancels and publish recycled buffers every eligible iteration. Never discard mandatory completions. |
+| Timers and closing connections | Expirations, wheel slots and reap items, resumable cursors | Keep overdue timers runnable, measure lateness, reserve close progress. Drain and shutdown walks also need slices. |
+| Active connections and exchanges | Ready handles, bytes and steps per endpoint, deduplicated level hints | Round-robin active work and carry unread readiness forward. Recheck state after a wake. Reserve endpoint progress under admission pressure. |
+| TLS handshakes and records | Separate ready queues, calls and bytes per visit | Limit new handshakes first. Rotate active records and bound retry work. Preserve alert and shutdown capacity. |
+| New admission | Connections, requests, streams or flows per pass | High/low hysteresis, finite queues and classified rejection. Apply per-class and worker ceilings before creating expensive state. |
+| Deferred frees and segment/generation reclamation | Objects, bytes and empty segments per slice | Reserve a return slot before acquiring the object. Back off admission when the return backlog grows. Worker handoff has a bounded cost. |
+| Future H2, UDP and QUIC | Streams, flows, datagrams, crypto and timer steps per owner | Use protocol-specific queues and separate credits. Ensure an always-ready peer or protocol cannot monopolize CPU, buffers or the common reserve. |
+
+Each class has a finite queue, item/byte budget, elapsed-work observation, continuation and starvation check. Budget exhaustion leaves work explicitly runnable. Select phase order and service weights from measured deadline, latency, fairness and I/O progress on the approved profile. Include the maximum indivisible TLS, protocol-library and allocator call under representative and adversarial load. Counted calls can still overrun an iteration. An unexplained violation blocks qualification. These are measured service objectives on general-purpose Linux. [Performance profiles](PERFORMANCE.md) · [Scheduler metrics](OPERATIONS.md#resource-and-scheduling-metrics)
 
 ### Completion tag (`io/OpTag.hpp`)
 
@@ -192,7 +208,7 @@ at startup. A protocol with no listener has capacity 0 and allocates nothing.
 
 ## 5. Memory
 
-- **No allocation on the data path** (I7). `HandlePool` has fixed capacity and
+- **I7 requires zero serving-path system-heap fallback.** The implemented `HandlePool` has fixed capacity and
   returns `{invalid, nullptr}` when full; the worker counts
   `conns_rejected` and closes the accepted fd (load shedding).
 - **Provided buffers.** One `mmap` slab (`Region`, pre-faulted on the worker
@@ -202,10 +218,37 @@ at startup. A protocol with no listener has capacity 0 and allocates nothing.
 - **Leases.** `BufferRing::Lease` is a move-only RAII handle that recycles on
   destruction; `publish()` makes recycled buffers visible once per loop
   iteration. Never hold a lease across an idle period (I10).
-- **Connection slots** are exactly `sizeof(T)` of their pool's type, so a
-  small type never pays for the largest one.
+- **Connection storage** is specialized per type. Each pool also pays for slot metadata, alignment and the fields embedded in that type. The current HTTP/1 object includes its largest responder alternative even while idle. [Layout measurement](../TODO.md#m0m5-technical-audit)
 - **Timers** are intrusive (`TimerNode` embedded in the connection): scheduling
   never allocates and a destroyed connection can't leave a stale timer behind.
+
+### Process memory budget
+
+M5.01 introduces one process ledger. Control grants finite credits to worker-local pools so ordinary acquisition touches only worker-owned state. Reserve the entire cost and any overlap before preparing a resource. Failed preparation rolls back the grant, while a kernel-visible or retiring allocation stays charged. A byte has one backing owner. Shared pins constrain its release and may be attributed to several generations without duplicating its backing charge.
+
+| Budget class | Accounting treatment |
+| --- | --- |
+| Fixed runtime | Worker state, ring mappings, provided-buffer ring descriptors, timers, control plane, metrics, log queues and fixed config. Charge RX payload slabs in the buffer class. |
+| Connections | TCP slots, downstream and upstream TLS sessions, concurrent handshakes, idle upstream sessions, UDP flows and QUIC connections. |
+| Streams | Active HTTP/1 exchanges, H2/H3 streams, request/response state, owned headers, trailers and protocol metadata. |
+| Buffers | RX/TX, BodyStream and relay chunks, TLS plaintext/ciphertext, QUIC CRYPTO and retransmission storage, HPACK/QPACK state. |
+| Configuration generations | Prepared, active and retiring snapshots, routes, trust stores, certificate contexts and ticket keys. Include resources pinned indirectly by queued commands, active operations and retained upstream sessions. Track underlying fd/connection/allocator charges by reference. |
+| Progress reserve | Untouchable by new admission. Cover outstanding I/O, mandatory protocol events, control messages, cancellation, TLS shutdown, draining, returns and retirement. |
+| Kernel and external headroom | Withhold margin for kernel-controlled socket buffers and pinning, uninstrumented allocator/library overhead and accounting uncertainty. Track known registrations and mappings explicitly. Reassess the margin from independent measurements. |
+
+Define **reserved** as outstanding authorized capacity credits, including unfulfilled preparation. **Committed** is the charged backing successfully prepared and held by Coring, including prepared, retiring and quarantined backing until release. **Used** is the occupied portion of that backing. A reserved progress allowance belongs inside the budget. Available admission credit excludes that allowance and all other outstanding reservations. Report mapped virtual bytes, process RSS and cgroup usage independently. Account deterministic pool metadata and library arenas directly. Estimate socket memory, extra kernel allocations, pinning overhead, uninstrumented library costs and allocator uncertainty separately with a safety margin. Track memlock and fd obligations in their native units. No internal ledger can predict exact RSS or all cgroup charges.
+
+Choose a finite effective ceiling from configured `runtime.max_memory` and available host resources. For each cgroup v2 ancestor inspect `memory.max` and `memory.current`, including charges from other processes. Use remaining headroom conservatively for *additional* commitments and avoid subtracting this process's existing usage twice. Use `memory.high` as an external pressure signal for throttling and reclamation. The internal ceiling remains explicit. Also inspect allowed CPUs, NUMA nodes, `RLIMIT_NOFILE`, `RLIMIT_MEMLOCK` and actual kernel capabilities. Check overflow on sums, products, rounding and conversions. Detect falling external headroom during service, suspend growth, trim optional idle resources and resume with hysteresis. [Linux memory controller](https://docs.kernel.org/admin-guide/cgroup-v2.html)
+
+M5.14 can start with conservative bounded local reservations. Its per-generation retirement cost includes everything that cannot be reclaimed because of that generation. Show exclusive and shared bytes, pending commands, TLS/backend references, idle sessions, fds and release conditions. M5.01 incorporates those reservations into the canonical ledger and tests identical totals through prepare, publication, failure and last release. Count and byte limits must both hold.
+
+### Segmented worker pools and admission
+
+M5.02 separates initial capacity, soft admission limit and hard resource limit. Control reserves process credit, prepares a stable segment and arranges prefault/first touch on the target NUMA node outside serving. Verify placement. The owner installs only fully prepared segments between iterations within its scheduler allowance. Allocate from worker-local free lists with a bounded index lookup. Keep live addresses fixed and preserve generation history for removed indices. Validate the 20-bit OpTag index boundary. M5.06 also removes the TLS retirement walk over all slots.
+
+Lower soft limits affect new work. Reject a hard ceiling below outstanding commitments during prepare. Detach an empty segment only after timers, queued handles, TLS pins and kernel borrows have retired. Return backing and credit after safe release. Verify concurrency, repeated growth/shrink, fragmentation, failure and process-cap contention. Preserve existing startup semantics for legacy settings. [Configuration compatibility](CONFIG_AND_RELOAD.md#capacity-and-compatibility)
+
+M5.08 separates admission for TCP connections, TLS handshakes, established TLS sessions, upstream connections and HTTP/1 requests. M8–M10 extend the same contract to H2/H3 streams, UDP flows and QUIC connections. On memory, fd, buffer, queue, upstream or retirement pressure, throttle new work, shed optional idle resources and protect the reserve. Re-arm temporarily buffer-starved active reads only with credit, a continuation and a deadline. Demonstrate that resource release needs no allocation from an exhausted ordinary pool. On deadline select the documented protocol-level rejection, reset or close, then resume admission below the low watermark. [Protocol policies](SECURITY.md#protocol-gates)
 
 ## 6. Error model
 
@@ -254,39 +297,34 @@ the three conflicting constants in Coring4). Rules the relay must follow:
 - Half-close: EOF on one side ⇒ flush the queue, `shutdown(SHUT_WR)` on the
   other; close when both directions are done.
 - Short sends are normal; `EchoConnection` shows the loop.
-- Zero-copy: `SEND_ZC` yields two CQEs (result with `F_MORE`, then `F_NOTIF`);
-  the buffer and the connection must stay alive until the second. Make the
+- For `SEND_ZC`, a result with `F_MORE` requires the buffer and owner to stay alive through `F_NOTIF`. A result without `F_MORE` completes the borrow. Make the
   threshold configurable and benchmark it (loopback falls back to copying).
-  `io_uring` has no `sendfile` opcode: static files use `splice(file→pipe→socket)`
-  or `read`+`send`; kTLS allows real `sendfile` from a helper.
+  The implemented static-file responder issues bounded reads and sends. Measure copies and latency on that path before considering a different transfer strategy.
 
 ## 8. Protocols
 
-Parsers and framers are **sans-IO**: bytes in, events out, no sockets.
+Parsers, framers and crypto adapters consume bytes and expose progress. The worker owns sockets, timers and I/O completion. L4 TCP stays outside Exchange. HTTP owns two bounded BodyStreams and independently managed ingress/egress endpoints in the M7 target. Isolate connection, stream, buffer and worker time budgets across protocols. [Exchange](EXCHANGE.md#protocol-independent-exchange) · [UDP accounting](SECURITY.md#udp-relay-accounting)
 
-- **HTTP/1.1** (`proto/http1`): implemented head parser is strict by policy —
-  it _rejects_ (never normalizes) bare LF, NUL/control characters, obs-fold,
-  whitespace before `:`, CL+TE together, duplicate/conflicting
-  `Content-Length`, `Transfer-Encoding` other than exactly `chunked`, and
-  head/URI/header-count over limits. Strings in `RequestHead` point into the
-  caller's buffer. Body framing and the response side are M4.
-- **HTTP/2** (M8): nghttp2 adapter; stream flow control mapped to the relay
-  watermarks; limits for rapid-reset, CONTINUATION floods, HPACK size.
-- **HTTP/3** (M10): ngtcp2 + nghttp3, UDP GSO/GRO, multishot `recvmsg`; encode
-  the worker id in the connection ID and steer with a reuseport eBPF program,
-  because QUIC connections migrate between 4-tuples.
-- **TLS** (M5): `TlsSession` will run OpenSSL with memory BIOs and expose
-  plaintext and ciphertext progress without fd access. The I/O-facing
-  transport will drive it through counted operations and feed the existing
-  HTTP/1 session. The control thread will publish prepared contexts alongside
-  the configuration snapshot. Allocate bounded transport storage and verify
-  OpenSSL's own data-path allocation and synchronization behavior before
-  wiring it into the worker. [M5 plan](../TODO.md#m5-tls-implementation-plan)
-- **L4** (M3): implemented; see `proto/l4/TcpRelay.hpp` and ADR 0009. UDP is M9.
-  ADR 0009 covers L4 passthrough only. HTTP/1/2/3 upstream session pooling, the
-  protocol-neutral request/response relay layer, sans-IO TLS and static-file
-  bodies are designed in a separate ADR at the start of M4; they reuse
-  `UpstreamPool` (and probably `UpstreamDialer`) but not L4's ownership model.
+| Layer | Selected implementation and boundary |
+| --- | --- |
+| Kernel I/O | liburing with one SINGLE_ISSUER ring per worker. Use provided buffers for eligible receives. Probe registered buffers, SEND_ZC, multishot and UDP offloads and measure copy savings against their pin and notification costs. Use counted conventional I/O when a capability is unavailable. |
+| TCP TLS 1.3 | OpenSSL behind sans-I/O `TlsSession`, with a bounded BIO and counted TCP adapter. This reuses deployed TLS semantics and the current integration. Client-mode verification is M5-E. The deployment build must pass allocator, synchronization and latency gates. |
+| HTTP/1.1 and HTTP/2 | Retain the strict Coring HTTP/1 parser. Use nghttp2's byte/callback API with `nghttp2_mem` and manual consumption-based flow control on both H2 roles. Worker-local adapters own serialization and stream wakeups. [nghttp2 allocator API](https://nghttp2.org/documentation/nghttp2_session_server_new3.html) |
+| QUIC and HTTP/3 | ngtcp2 with `ngtcp2_mem` for transport, nghttp3 with `nghttp3_mem` for H3. Their C APIs support explicit worker-owned connection/stream state from C++23. QUIC carries TLS handshake data in CRYPTO frames and performs packet protection. Qualify the crypto helper independently. [nghttp3 allocator API](https://nghttp2.org/nghttp3/nghttp3_conn_server_new.html) |
+| Configuration and control | Keep toml++ on control with immutable prepared resources. Keep coringd and the thin C++23/POSIX coringctl over the authenticated Unix socket. Parsing, formatting and command allocation stay outside serving. |
+| Logging and metrics | Keep bounded SPSC access logs with an independent writer and single-writer metric shards with Prometheus rendering on control. Finite labels and sampled histograms bound collection cost. |
+
+For QUIC, route an issued connection ID (CID) to the worker that owns the connection, including during NAT rebinding and path migration. Qualify initial packet placement, CID issuance, rotation and retirement with the selected Linux `SO_REUSEPORT` steering arrangement. A single-worker functional run leaves multi-worker routing open. M9 separately enforces UDP-wide source and listener credit across workers. [Transport qualification](../TODO.md#m10-01) · [UDP accounting](SECURITY.md#udp-relay-accounting)
+
+### TLS backend qualification
+
+M5.10 begins on the existing adapter. Pin library release/build IDs, compile options, provider and CPU features. Separate cold init, control preparation, full and resumed handshakes, first/steady records and retirement. For each synchronization object record identity over its lifetime, purpose, owner (process, provider, library context, SSL_CTX, SSL session or thread), stacks on every accessing thread, frequency, lock mode, contended waits, off-CPU time, throughput and tails. Shared address observations alone establish access. Correlate actual contention separately.
+
+Trace every allocation site, charge, retaining reference and free thread, including fallback paths beyond allocator hooks. Cover encryption/decryption, resumption, KeyUpdate, alerts, certificate validation, handshake and allocation failures, shutdown, destruction, certificate replacement and repeated retirement. Record outside-hook libc/provider calls, memory syscalls, unobserved locks, trace loss and positive controls. A zero count supports only the observed phase, workload, build and event coverage. Preserve the historical 92-block result and scratch builds that reclaimed arenas. Vary worker-local OSSL_LIB_CTX, provider isolation, cold preparation, certificate and backend lifetimes, owner-thread OPENSSL_thread_stop_ex where applicable, deferred foreign frees and context/provider/arena destruction order. Determine which survivors are bounded process state and which must retire with a generation. [Historical experiments](../TODO.md#deployment-qualification) · [OpenSSL context lifetime](https://docs.openssl.org/3.5/man3/OSSL_LIB_CTX/)
+
+Require zero serving system-heap fallback, zero steady-state cross-worker mutex/rwlock use and zero blocking serving calls. Repeated handshakes and rare worker callbacks still count as serving. Global cold initialization is allowed. Require bounded deferred frees, deterministic allocation failure, accounted process-lifetime storage and release of retired-generation obligations on their documented conditions. A thread-affine initialization or destruction step that requires a shared lock in serving code remains a design blocker. Measure indivisible operations and the integrated runtime before considering offload.
+
+If a supported OpenSSL build fails mandatory gates, evaluate a separate compile-time AWS-LC build. Compare equal policies and workloads for correctness, peer interoperability, security maintenance, allocator ownership, synchronization, full/resumed handshakes, record throughput, memory, tail latency, rotation and retirement. Test TCP and the compatible ngtcp2_crypto_boringssl helper. For OpenSSL, inspect ngtcp2_crypto_ossl and its distinct version requirements. In the inspected ngtcp2 v1.18.0 source the helper allocates CRYPTO buffers, context and transport parameters directly. Re-audit the selected release and transitive calls. Core-library allocator hooks alone cannot qualify an adapter. Preserve TLS semantics and use maintained library primitives. [ngtcp2 backend matrix](https://github.com/ngtcp2/ngtcp2/blob/v1.18.0/README.rst) · [Inspected adapter](https://github.com/ngtcp2/ngtcp2/blob/v1.18.0/crypto/ossl/ossl.c)
 
 ## 9. Observability
 
@@ -304,5 +342,4 @@ latency with HDR histograms on the load generator (BENCHMARKING.md).
   (same uid as the daemon or root), 1 s receive timeout.
 - Parser strictness as above; hard limits on head size, header count, URI.
 - systemd unit drops privileges, keeps only `CAP_NET_BIND_SERVICE`.
-- Planned (M7): per-IP connection limits, slowloris/header-bomb timeouts
-  (`header_timeout_ms`), access-log ring.
+- M7 qualifies per-peer limits, header deadlines, deployment isolation and the existing access-log path. [Security contract](SECURITY.md)

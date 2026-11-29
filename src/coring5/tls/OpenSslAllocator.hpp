@@ -15,6 +15,8 @@ struct Slot;
 [[nodiscard]] Result<> install(const OpenSslLimits &limits) noexcept;
 [[nodiscard]] bool on_control_thread() noexcept;
 [[nodiscard]] Result<> attach_control() noexcept;
+// Prime the OpenSSL error queue on the attached control thread.
+[[nodiscard]] Result<> prepare_control_errors() noexcept;
 void detach_control() noexcept;
 [[nodiscard]] Result<> attach_worker(std::size_t worker) noexcept;
 [[nodiscard]] Result<bool> detach_worker() noexcept;

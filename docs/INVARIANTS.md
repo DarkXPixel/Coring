@@ -1,10 +1,10 @@
 ## Quick Reference (TL;DR)
 
 - I1: `Ring` lives/used only on its worker thread; `Worker` built and `init()`ed on that thread.
-- I2: count EVERY CQE-producing submission at queue time via `counted(queued)`; cancel SQEs, linked timeouts (2), SEND_ZC (result+NOTIF) count; multishot drops on CQE without `F_MORE`; unqueued -> not counted -> shed.
+- I2: count EVERY CQE-producing submission at queue time via `counted(queued)`; cancel SQEs, linked timeouts (2), SEND_ZC (result and any advertised NOTIF) count; multishot drops on CQE without `F_MORE`; unqueued -> not counted -> shed.
 - I3: close = Closing -> counted `cancel_fd` (SQ full: `shutdown(2)`) -> wait `inflight==0` -> close fd -> Closed -> Worker reaps after CQE batch; no `on_cqe` in Closing.
 - I4: `HandlePool` `{index, gen32}`, gen 0 invalid; `OpTag` gen:32|index:20|kind:5|pool:4|aux:3; `stale_events` must be 0 for own ops; stale peer links are normal.
-- I5: worker config apply is infallible; all fallible work on control thread.
+- I5 requires infallible worker apply. M5.04 addresses the current post-publication listener allocation.
 - I6: every byte stream has a bounded queue with high/low watermarks.
 - I7: no data-path heap allocation; shed load (`conns_rejected`); never `terminate()` except `io_uring_enter` in `Worker::run`.
 - I8: connections store ids (`ListenerId`, `UpstreamId`), never snapshot pointers; worker drops snapshot ref before `ack`.
@@ -28,10 +28,10 @@ is enforced in code, and how it is tested.
 | I2  | Every SQE is counted in-flight at prep time; only a CQE without `F_MORE` decrements                   | `ConnCore::counted()`, `Ring::prep` returns `bool`; `assert` in `ConnCore::begin_cqe`                                                   |
 | I3  | fd closed / slot freed only when `Closing && inflight == 0`                                           | `ConnCore::finish()`, `Worker::reap_closed()`                                                                                           |
 | I4  | `user_data = gen:32 \| index:20 \| kind:5 \| pool:4 \| aux:3`, checked on every lookup; `stale_events == 0` | `OpTag`, `HandlePool::get`, `WorkerMetrics::stale_events` asserted in tests                                                             |
-| I5  | Applying config on a worker is infallible                                                             | `ConfigManager` does all fallible work first; `Worker::apply` only swaps and arms                                                       |
+| I5  | Applying config on a worker is infallible                                                             | Target I5. M5.04 must remove post-publication listener allocation                                                       |
 | I6  | Every byte stream has a bounded queue with watermarks                                                 | `limits.queue_*_watermark`; relay design in ARCHITECTURE §7 (M3)                                                                        |
 | I7  | No heap allocation on the data path; shed load, never `terminate()`                                   | Fixed-capacity pools, `conns_rejected`, SQ-full handling                                                                                |
-| I8  | Connections store stable ids, never pointers into a snapshot; old snapshots die on the control thread | `ListenerId`, `ReloadAck`, `ApplyConfig::snapshot.reset()` before ack                                                                   |
+| I8  | Connections store stable ids, never pointers into a snapshot; old snapshots die on the control thread | Stable IDs are implemented. M5.14 must cover final ownership after an ACK timeout                                                                   |
 | I9  | Every wait has a deadline                                                                             | `TimerWheel`, `DeadlineKind`, limits table                                                                                              |
 | I10 | Never hold a provided buffer across an idle period                                                    | `BufferRing::Lease` is for one recv→process→send step                                                                                   |
 
@@ -59,8 +59,7 @@ at the moment it is queued (not when it is submitted):
   sent would be silently ignored).
 - **Multishot** ops (accept, poll, multishot recv) keep producing CQEs with
   `IORING_CQE_F_MORE`; the count drops only on the CQE _without_ it.
-- **`SEND_ZC`** produces a result CQE (`F_MORE`) then an `F_NOTIF` CQE; the
-  buffer and slot live until the second.
+- **`SEND_ZC`** retains the buffer and slot through the notification when the result CQE advertises `F_MORE`. A result without that flag is terminal.
 - A submission that could not be queued (SQ full after a forced submit) returns
   `false` and must **not** be counted. `counted(bool queued)` encodes this.
 
@@ -74,7 +73,7 @@ if (!counted(ctx.ring.recv_provided(fd(), bgid, tag(OpKind::Recv))))
 ```
 close(why):  state = Closing; cancel timer
              if inflight == 0            → finish()
-             else cancel_fd (counted)    → (if SQ full: shutdown(2) forces completions)
+             else cancel_fd (counted)    → (if SQ full: shutdown(2) requests progress)
 each CQE:    --inflight (unless F_MORE); in Closing, T::on_cqe() is NOT called
              if Closing && inflight == 0 → finish()
 finish():    close(fd); state = Closed; ctx.mark_closed(handle)
@@ -84,6 +83,26 @@ reap:        Worker destroys Closed connections after the CQE batch, never from
 
 Closing the fd only at the end also prevents fd-number reuse from hitting a
 later `cancel_fd` meant for a different socket.
+
+### I/O ownership and quiescence
+
+M5.03 must discharge the following proof for every current operation and any future ring adapter. A successful queue takes a lifetime pin immediately, including an SQE awaiting submission or a retryable enter. Submission permits kernel access. A failed queue contributes no operation. Keep the operation owner, fd owner and referenced addresses stable through the terminal condition below. A completion transfers any returned fd or buffer ID to exactly one recipient. During Closing, the owner still accounts completions and releases returned resources even when application callbacks are suppressed. [Ring surface](../include/coring5/io/Ring.hpp)
+
+| Ring operation | Operation owner and fd owner | Kernel-visible storage or result | Terminal condition and reuse rule |
+| --- | --- | --- | --- |
+| accept_multishot | Listener slot owns operation and listening fd | Each successful shot returns a new fd | Terminal CQE without F_MORE ends the accept. Transfer each accepted fd to a connection or close it, including late success on removal. Retain slot and listening fd through accept and cancel completions. |
+| poll_disconnect / poll_multishot | Connection owns socket poll and fd. Worker owns mailbox poll, mailbox owns eventfd | Poll identity and fd | Disconnect poll ends on its single CQE. Mailbox multishot ends without F_MORE. Disarm and drain before owner destruction. |
+| recv / recv_provided / recv_multishot_provided | Connection or transport owns operation, endpoint owns fd, worker owns buffer group | Stable destination or selected buffer ID per CQE | Single receive ends on result. Multishot remains live until terminal CQE. For each buffer flag, take and return that lease exactly once, including during closure. Keep group backing until kernel and application releases. |
+| send / send_zc | Endpoint owns operation and fd, application/TLS/chunk owner pins byte span | Exact submitted range, including any lease | Normal send ends on result. Retain zero-copy bytes through F_NOTIF when the result advertises F_MORE, otherwise the result is terminal. Account short progress before submitting a suffix. |
+| connect / connect_with_timeout | Dialing endpoint owns operation and fd | Socket address, linked timespec and both tags | Plain connect has one terminal CQE. Queue the linked pair atomically, count and drain each independently in either order. A timeout result cannot release the other operation's storage. |
+| open_file / stat_file / read_file | File responder owns operation and file fd. Prepared static root owns directory fd | Path and open_how, statx result, or read destination | Each ends on its own result. Adopt or close a successfully opened fd even after cancellation. Pin root, metadata and destination until terminal CQE. |
+| shutdown / cancel_fd / cancel_tag | Endpoint, listener or worker owns request. Target fd stays with its owner | Tag or fd identity and outstanding target resources | Each request has its own result. Failed, racing or successful cancellation still requires proof of target termination. Hold fd ownership until pending fd-addressed cancellations retire. |
+| timeout | Worker owns tick and stable timespec, with no fd | Timespec and worker tag | Consume the timeout target's own terminal CQE, including on cancellation. A cancel SQE has a separate result. Stop rearming during final drain. |
+| Buffer registration, recycle and publication | Worker owns ring, registered group, slab and application leases | Buffer ring entries, selected data and any fixed mappings | Publication hands returned IDs to the kernel once per worker iteration. Quiesce producers, drain returns and unregister or obtain a documented synchronous release for the selected kernel API before unmapping. |
+
+A quiescent worker has stopped creating work, drained queued and submitted owned operations including infrastructure, consumed every required result/notification, and reconciled returned fds, leases and CQ backlog. Reap connection/listener slots after the completion batch. Detach timers, exchanges and TLS leases, close owned fds after their final borrowers, unregister buffers while the ring is valid, and destroy the ring before releasing any backing still subject to kernel access. Retire TLS contexts/providers and allocator arenas after their last dependent session and deferred free. Require a proof for every release in the destructor, including initialization failure.
+
+A full SQ may require deferred cancellation or socket shutdown to provoke progress. Continue reaping under CQ backlog and reserve capacity for cancellation. A hard-stop or heartbeat timeout escalates recovery. If kernel access cannot be excluded, retain the owners and delegate final process termination to the supervisor without running unsafe in-process destruction. Late CQEs for a closing owner are expected, stale peer handles may be discarded, and stale own-operation completions remain a failed invariant. [M5.03 acceptance](../TODO.md#m5-03) · [liburing zero-copy completion contract](https://github.com/axboe/liburing/blob/master/man/io_uring_prep_send_zc.3)
 
 ## I4 — Handles and the generation tripwire
 
@@ -114,12 +133,7 @@ Tests/CI must assert `stale_events == 0` (integration tests do).
 
 ## I5 — Infallible apply
 
-`ConfigManager::apply` (control thread): validate → reject runtime changes →
-assign ids → **bind new sockets** → build snapshot → post → wait for acks →
-retire old snapshot. Anything that can fail is before the post. The worker side
-swaps a `shared_ptr`, arms accepts on already-open fds, and cancels removed
-listeners. The one worker-side failure left is "listener pool full"
-(1024 per worker), reported through `ReloadAck::failures()`.
+I5 is the required commit contract. Control prepares snapshots and sockets today, but worker apply can still exhaust listener slots after snapshot replacement. M5.04 reserves slots, commands and capacity for old and new listeners before publication. M5.14 preserves ownership until safe retirement. [Transaction contract](CONFIG_AND_RELOAD.md#transaction-lifecycle)
 
 ## I6 — Bounded queues
 
@@ -130,7 +144,7 @@ cannot grow without limit.
 
 ## I7 — No data-path allocation, no terminate
 
-- Pools are fixed-capacity; exhaustion ⇒ `conns_rejected++` and close the fd.
+- Current connection pools are fixed at startup. Exhaustion increments `conns_rejected` and closes the new fd. M5.02 changes capacity management only for an opt-in scalable profile. Control funds and prepares segments within the hard ceiling. Serving uses worker-local free lists and preserves zero system-heap fallback. Existing fixed-capacity configurations retain their documented behavior.
 - SQ exhaustion ⇒ `Ring::prep_*` forces one submit and retries; if still full it
   returns `false`; callers shed the connection. The worker loop re-arms its own
   tick/mailbox ops on the next iteration instead of aborting.
@@ -141,18 +155,14 @@ cannot grow without limit.
 
 - Connections keep `ListenerId`/`RouteBinding`/`UpstreamId`, and look things up
   per request, so keep-alive connections see new config on their next request.
-- A worker drops its reference to the old snapshot **before** acking
-  (`msg.snapshot.reset(); ack->complete()`), and `ConfigManager` holds the last
-  reference until all acks arrive, so the (possibly large) old snapshot is
-  destroyed on the control thread, never in a worker's hot loop.
+- A worker hands off its old snapshot before ACK. Active work pins only the prepared resources it needs. Current ACK timeout handling cannot guarantee which thread releases the last old reference. M5.14 retains a control owner through worker handoff, outstanding pins and I/O quiescence. Expensive destruction occurs on control.
 
 ## I9 — Deadlines
 
 Every wait has a `DeadlineKind` and a configured limit: idle, header read, body
 idle, upstream connect, upstream first byte, write stall, keep-alive, max
 lifetime, drain. The timer wheel is one coarse wheel per worker (resolution
-`runtime.tick_ms`); only `connect` uses a `LINK_TIMEOUT`. `EchoConn` and the
-stubs implement the idle/header/write deadlines they need.
+`runtime.tick_ms`); only `connect` uses a `LINK_TIMEOUT`. The implemented echo, TCP relay and HTTP/1 paths arm deadlines for their respective states. M5.07 must demonstrate timely expiry under CQ, handshake and admission pressure.
 
 ## I10 — No buffers parked on idle connections
 
@@ -163,14 +173,26 @@ copied into a bounded per-connection staging area and the lease released.
 
 ---
 
+### Resource and scheduling extensions for M5–M10
+
+I4 also constrains segmented pools. Keep stable addresses and index-to-segment identity, retain generation history across empty-segment removal and regrowth, and validate representable OpTag indices before admission. Reclamation waits for kernel, application, timer and queued references. Free-list operations and retirement slices have bounded serving cost.
+
+I6/I7 require distinct connection, handshake, stream, flow and buffer budgets. Protect a reserve that only admitted work, mandatory protocol/control events, cancellation, drain and reclamation may consume. Verify an allocation-free resource-return path or a separately reserved completion path under simultaneous exhaustion. A bounded wait ends in a safe deadline action. Resume admission below the low watermark. Charge shared resources once, including transitively retained generations, until the last dependent release. [Memory model](ARCHITECTURE.md#process-memory-budget)
+
+I1/I7 apply to callbacks, admissions, failure handling, records and bounded handoffs while serving. All specialized queues need bounded service, continuation, overflow policy and progress metrics. Permit idle ring waiting only after checking all runnable work. Cold initialization, configuration preparation and expensive retirement have separate ownership and timing. For nonpreemptible crypto, protocol and allocator calls the measured latency contract applies to one call as well as the entire iteration. [Scheduler](ARCHITECTURE.md#bounded-cooperative-scheduling)
+
+I5/I8 separate config generation, effective TLS security policy and ticket epoch. Existing configurations use global revocation on accepted reloads. Qualified affected mode preserves compatible scopes and rejects incompatible tickets, including ones minted by retiring sessions. Full ACK fences new handshakes on every worker. A PENDING generation retains the necessary keys and contexts. [Migration and revocation](CONFIG_AND_RELOAD.md#ticket-invalidation-and-migration)
+
 ## Review checklist for any new connection type (`ConnectionType` concept)
 
-- [ ] Every ring submission is wrapped in `counted()`, and failure to queue closes the connection.
-- [ ] No submission when `closing()`.
+Use this form for each new connection type. The active milestone tasks and acceptance evidence are in the [backlog](../TODO.md#active-development-backlog).
+
+- [ ] Count each successfully queued connection operation at prep. A failed queue keeps ownership local and follows its documented bounded retry or close path.
+- [ ] Once closing, issue only the documented cancellation and shutdown work. Account for target completions and any returned resources.
 - [ ] No pool destroy from inside a callback; the worker reaps `Closed` slots.
 - [ ] Registered in `ConnPools` with its own `PoolId` (no virtual functions).
 - [ ] Other connections referenced only by `Handle`; a stale lookup is handled.
-- [ ] Leases are released (or moved into a bounded staging buffer) before going idle.
+- [ ] Copy partial input to bounded staging and return its provided-buffer lease before going idle.
 - [ ] Every wait arms a deadline; `on_timer` handles it.
 - [ ] `on_drain` finishes the in-progress unit of work and then closes.
 - [ ] A `FakeRing`-style test closes it at every state (see TESTING.md).

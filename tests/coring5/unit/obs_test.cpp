@@ -1,6 +1,7 @@
 #include "coring5/obs/Metrics.hpp"
 #include "coring5/obs/SpscRing.hpp"
 #include <gtest/gtest.h>
+#include <sstream>
 #include <thread>
 
 using namespace Coring5;
@@ -34,6 +35,36 @@ TEST(Metrics, RenderAggregatesShards) {
   EXPECT_NE(text.find("reason=\"timeout\"} 6"), std::string::npos) << text;
   EXPECT_NE(text.find("coring_stale_events_total 0"), std::string::npos)
       << text;
+}
+
+TEST(Metrics, RenderRawLoopHistogramShards) {
+  std::vector<WorkerMetrics> shards(2);
+  inc(shards[1].accepts, 7);
+  shards[0].loop_ns.record(0);
+  shards[0].loop_ns.record(1023);
+  shards[1].loop_ns.record(1024);
+  shards[1].loop_ns.record(UINT64_MAX);
+
+  std::istringstream text(render_loop_histograms(shards));
+  std::string header;
+  std::getline(text, header);
+  ASSERT_EQ(header, "loop-histograms-v1 2 48");
+  for (std::size_t worker = 0; worker < shards.size(); ++worker) {
+    std::size_t id;
+    uint64_t accepts;
+    ASSERT_TRUE(text >> id >> accepts);
+    EXPECT_EQ(id, worker);
+    EXPECT_EQ(accepts, worker == 0 ? 0U : 7U);
+    for (std::size_t b = 0; b < Log2Histogram::kBuckets; ++b) {
+      uint64_t count;
+      ASSERT_TRUE(text >> count);
+      const bool recorded =
+          worker == 0 ? b == 0 || b == 10 : b == 11 || b == 47;
+      EXPECT_EQ(count, recorded ? 1U : 0U);
+    }
+  }
+  std::string extra;
+  EXPECT_FALSE(text >> extra);
 }
 
 TEST(SpscRing, FullRingDropsInsteadOfBlocking) {

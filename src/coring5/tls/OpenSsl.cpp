@@ -7,6 +7,7 @@
 #include <openssl/err.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -14,6 +15,13 @@
 #include <limits>
 #include <memory>
 #include <utility>
+
+#ifdef CORING5_M5_ARENA_AUDIT
+#include <openssl/params.h>
+#include <openssl/provider.h>
+
+#include <cstdio>
+#endif
 
 namespace Coring5 {
 namespace {
@@ -144,6 +152,9 @@ Result<> start_openssl(const OpenSslLimits &limits) noexcept {
     return installed;
   }
   const auto initialized = []() noexcept -> Result<> {
+    if (auto errors = OpenSslMemory::prepare_control_errors(); !errors) {
+      return errors;
+    }
     OpenSslMemory::Scope scope;
     if (OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, nullptr) != 1 ||
         scope.exhausted()) {
@@ -159,9 +170,9 @@ Result<> start_openssl(const OpenSslLimits &limits) noexcept {
     if (index < 0) {
       return call.failure();
     }
-    BioMethodPtr method{
-        BIO_meth_new(index | BIO_TYPE_SOURCE_SINK, "Coring5 bounded TLS queues"),
-        BIO_meth_free};
+    BioMethodPtr method{BIO_meth_new(index | BIO_TYPE_SOURCE_SINK,
+                                     "Coring5 bounded TLS queues"),
+                        BIO_meth_free};
     if (!method || BIO_meth_set_read_ex(method.get(), bio_read) != 1 ||
         BIO_meth_set_write_ex(method.get(), bio_write) != 1 ||
         BIO_meth_set_ctrl(method.get(), bio_control) != 1 || call.exhausted()) {
@@ -207,6 +218,35 @@ OpenSslControlScope::~OpenSslControlScope() {
   }
 }
 
+#ifdef CORING5_M5_ARENA_AUDIT
+void audit_openssl_providers(const char *stage) noexcept {
+  auto scope = OpenSslControlScope::acquire();
+  if (!scope) {
+    std::fprintf(stderr, "M5_PROVIDER_END %s 0\n", stage);
+    return;
+  }
+  const int success = OSSL_PROVIDER_do_all(
+      nullptr,
+      [](OSSL_PROVIDER *provider, void *data) {
+        const auto *label = *static_cast<const char **>(data);
+        char *version = nullptr;
+        auto params = std::to_array<OSSL_PARAM>(
+            {OSSL_PARAM_construct_utf8_ptr(OSSL_PROV_PARAM_VERSION, &version,
+                                           0),
+             OSSL_PARAM_construct_end()});
+        if (OSSL_PROVIDER_get_params(provider, params.data()) != 1 ||
+            version == nullptr) {
+          return 0;
+        }
+        std::fprintf(stderr, "M5_PROVIDER %s %s %s\n", label,
+                     OSSL_PROVIDER_get0_name(provider), version);
+        return 1;
+      },
+      &stage);
+  std::fprintf(stderr, "M5_PROVIDER_END %s %d\n", stage, success);
+}
+#endif
+
 Result<> start_openssl_worker(std::size_t worker) noexcept {
   if (buffer_method == nullptr) {
     return unexpected_error(Errc::InvalidArgument);
@@ -248,7 +288,8 @@ OpenSslServerContext::OpenSslServerContext(
 
 OpenSslServerContext::~OpenSslServerContext() {
   if (state_ != nullptr) {
-    OpenSslCall call;
+    // Retirement only releases resources. Touching the error queue here
+    // could start its lazy initialization on a cold, exhausted thread.
     SSL_CTX_free(state_->context);
     std::destroy_at(state_);
     OPENSSL_free(state_);
@@ -262,6 +303,9 @@ OpenSslTicketKeys::prepare(TimePoint now, uint64_t policy,
       (previous &&
        (previous->policy() != policy || !previous->rotation_due(now)))) {
     return unexpected_error(Errc::InvalidArgument);
+  }
+  if (auto errors = OpenSslMemory::prepare_control_errors(); !errors) {
+    return std::unexpected(errors.error());
   }
   OpenSslCall call;
   if (!previous) {
@@ -510,6 +554,9 @@ OpenSslServerContext::load(const char *chain_path,
       *key_path == '\0') {
     return unexpected_error(Errc::InvalidArgument);
   }
+  if (auto errors = OpenSslMemory::prepare_control_errors(); !errors) {
+    return std::unexpected(errors.error());
+  }
   OpenSslCall call;
   ContextPtr context{SSL_CTX_new(TLS_server_method()), SSL_CTX_free};
   if (!context ||
@@ -540,6 +587,13 @@ OpenSslServerContext::load(const char *chain_path,
       SSL_CTX_use_PrivateKey_file(context.get(), key_path, SSL_FILETYPE_PEM) !=
           1 ||
       SSL_CTX_check_private_key(context.get()) != 1 || call.exhausted()) {
+    return call.failure();
+  }
+  // Populate the leaf's extension cache before publishing the context. TLS
+  // chain construction can otherwise charge generation-owned data to a slot.
+  // Purpose -1 only initializes the cache. Leave certificate checks to TLS.
+  (void)X509_check_purpose(SSL_CTX_get0_certificate(context.get()), -1, 0);
+  if (call.exhausted()) {
     return call.failure();
   }
   auto *storage = static_cast<State *>(OPENSSL_malloc(sizeof(State)));

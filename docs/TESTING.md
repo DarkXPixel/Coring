@@ -1,6 +1,6 @@
 # Testing strategy
 
-Runner: GoogleTest under `ctest`. Labels select the tier:
+GoogleTest runs under CTest. Select the affected targets in a scratch build under `/tmp` with warnings as errors. [Build and test procedure](../CORING5_GUIDE.md#build-and-test-under-tmp)
 
 | Label         | What                                                       | Needs                                                     |
 | ------------- | ---------------------------------------------------------- | --------------------------------------------------------- |
@@ -8,15 +8,7 @@ Runner: GoogleTest under `ctest`. Labels select the tier:
 | `uring`       | Integration: real `coringd` stack in-process, real sockets | working `io_uring` (skips itself with a reason otherwise) |
 | `fuzz-replay` | Replays corpus/regression files through fuzz targets       | clang build with `CORING5_FUZZ=ON`                        |
 
-```sh
-cmake --preset coring5-debug && cmake --build --preset coring5-debug
-ctest --test-dir build-coring5-debug -L unit --output-on-failure
-ctest --test-dir build-coring5-debug -L uring --output-on-failure --timeout 120
-python3 tools/check_layering.py
-```
-
-Sanitizer presets: `coring5-asan` (ASan+UBSan), `coring5-tsan`. Run the whole
-suite under both before merging anything touching `io/` or `runtime/`.
+Use the Coring5 debug preset, `ctest -R` or `-L`, `--no-tests=error`, `--output-on-failure` and a short timeout. Run ASan/UBSan for lifetime and arithmetic changes and applicable TSan checks for handoffs. Preserve the exit status and report real-ring skips separately.
 
 ## 1. Current coverage (what exists)
 
@@ -75,8 +67,7 @@ suite under both before merging anything touching `io/` or `runtime/`.
 
 ## 3. What is not covered yet (priorities)
 
-1. **`FakeRing` + randomized lifecycle tests** (§4) — the main missing net;
-   build before M3.
+1. Extend the shipped FakeRing seam and real-ring suite with the forced-shutdown ownership matrix in M5.03.
 2. Per-state client-disconnect table for every connection type.
 3. Control server (malformed commands, slow client, wrong uid).
 4. Failure injection for `Ring::create` (blocked syscall) → `Daemon::start`
@@ -84,18 +75,13 @@ suite under both before merging anything touching `io/` or `runtime/`.
    sandboxes; add an explicit test.)
 5. Kernel matrix (6.1 LTS, current).
 
-## 4. FakeRing — the deterministic lifecycle harness (to build in M1)
+<a id="4-fakering--the-deterministic-lifecycle-harness-to-build-in-m1"></a>
 
-Goal: find lifecycle bugs without flaky networks.
+## 4. FakeRing and deterministic lifecycle tests
 
-**Status: not written yet** (the path below does not exist).
+FakeRing and FakeBufferRing implement the compile-time production seam. Unit tests instantiate the real worker/connection adapters, record submissions and deliver selected CQEs and flags. M1 has seeded lifecycle evidence and M4 has seeded Exchange schedules. Because the fake never performs kernel I/O, real-ring tests must demonstrate kernel-side lifetime and buffer behavior separately. [FakeRing](../include/coring5/io/FakeRing.hpp) · [Worker harness](../tests/coring5/unit/worker_fake_test.cpp) · [Seeded Exchange harness](../tests/coring5/unit/exchange_random_test.cpp)
 
-**Seam.** `io/Ring.hpp` is the real `io_uring` implementation. Add
-`tests/coring5/support/FakeRing.hpp` with the same member functions
-(`accept_multishot`, `recv_provided`, `send`, `cancel_fd`, `timeout`, `reap`,
-`submit_and_wait`, …) and select it per CMake target (link-time or via a
-`using Ring = FakeRing` in a test-only `IoContext` build). No runtime cost in
-production and no template explosion.
+The following fixtures describe the deterministic contract and its extensions.
 
 **Behaviour.** Prepared SQEs are recorded. The test (or a seeded scheduler)
 decides which CQEs to deliver and in what order:
@@ -105,19 +91,19 @@ decides which CQEs to deliver and in what order:
 - `-ECANCELED` for ops hit by a cancel, delivered in arbitrary order relative
   to other CQEs
 - multishot CQEs with and without `F_MORE`
-- `SEND_ZC`: result CQE, then `F_NOTIF` later
+- `SEND_ZC` result followed by `F_NOTIF` when advertised, and a terminal result without `F_MORE`
 - late CQEs after a close request; a timer firing between two CQEs; an
   upstream completing before its client
 - SQ-full: `prep_*` returning `false`
 
-**Properties asserted after every schedule** (thousands of seeds, CI):
+The verification properties for complete schedules are listed below.
 
 1. `connections.live() == 0` once all in-flight CQEs are delivered
 2. every provided buffer is back in the ring (`free_count() == count()`)
 3. every connection reached `Closed` with `inflight == 0`
 4. `stale_events == 0`
 5. no CQE delivered to a connection after it was destroyed
-6. no fd left open (fake fd table)
+6. fd ownership reconciles using the harness and real-ring fd observations
 
 Reduce failures to a seed + a printed CQE trace.
 
@@ -157,10 +143,7 @@ it only as a style rule, not as a safety rule.
 
 ## 5. Fuzzing
 
-Targets exist for the HTTP/1 head, config and endpoint. To add (priority order):
-chunked decoder (M4), path normalizer and route match (with property tests:
-normalization idempotent, never escapes root), HTTP/1 response parser (upstream
-replies), SNI/ClientHello extractor, HTTP/2 frame adapter, QUIC Initial.
+The current targets cover HTTP/1 head and body, config and endpoint. Further path, response, protocol and TLS adapter fuzzing is scoped by the milestone exposure and defense contract. [Current fuzz targets](../tests/coring5/fuzz/CMakeLists.txt)
 
 Conventions:
 
@@ -174,7 +157,11 @@ Conventions:
   then `build-coring5-fuzz/tests/coring5/fuzz/fuzz_http1_head corpus/ -max_total_time=600`.
   CI runs 30 s per target as a smoke test; run longer nightly.
 
-## 6. Integration scenarios still to write (by milestone)
+<a id="6-integration-scenarios-still-to-write-by-milestone"></a>
+
+## 6. Integration scenarios by milestone
+
+Use these scenario families for regressions and extensions. M3/M4 historical evidence and remaining deferrals are in the backlog.
 
 - **M3:** upstream refuse / accept-then-reset / hang / partial / slow; slow
   reader and slow writer with bounded RSS; `ulimit -n` low (EMFILE) and a small
@@ -188,7 +175,7 @@ Conventions:
   Check SNI certificates, ALPN, wrong-name verification and resumption with
   `openssl s_client`, then run `testssl.sh` against the agreed policy. Require
   zero failed full handshakes during certificate reload on kept listeners.
-  See the [M5 acceptance checklist](../TODO.md#m55-record-milestone-acceptance).
+  See the [M5 deployment qualification](../TODO.md#m5-13).
 - **M6:** reload under load with routes/certs/upstreams changing; SIGTERM under
   load; `kill -9` + restart.
 - **M8/M10:** `h2spec`; QUIC interop runner; migration; `tc netem` loss/reorder.
@@ -202,3 +189,35 @@ on all Coring5 targets (`CORING5_WERROR`). Hosted runners may block `io_uring`,
 in which case the `uring` label skips; keep a self-hosted runner or a
 QEMU/virtme-ng job on a 6.1+ kernel for the real signal.
 Valgrind is not useful for `io_uring`; use ASan/TSan.
+
+## Qualification evidence
+
+Each active task in TODO names its applicable evidence categories. The categories below are evidence types, independent of CTest labels. Save revision and local changes, exact commands, build and dependency IDs, effective config, kernel/capabilities, seed, exit status and the actual assertions or raw observations. Record the reason for exclusions and name the task that owns outstanding coverage. [Active checklist](../TODO.md#active-development-backlog)
+
+| Category used in TODO | Required evidence |
+| --- | --- |
+| Unit | Deterministic boundary, ownership, arithmetic and state-transition assertions, including invalid transitions, stale references and repeated release. |
+| FakeRing | Scripted production worker/adapter seam. Exercise partial or interrupted I/O, delayed CQEs, SQ-full, cancellation races and reordering. Save a failing seed or CQE trace. |
+| Real ring | Socket/file integration on Linux 6.1+ with the actual kernel, registration and completions. Run on a capable minimum and deployment kernel for lifetime-sensitive changes. Record feature availability, pass and skip counts. |
+| Conformance | Applicable protocol suite, version, case list, exclusions and wire-visible results against the supported feature profile. |
+| Interop | Independent peer implementations in client and server roles. Record versions, negotiated protocol, trust, resumption and end-to-end outcomes. |
+| Alloc-fail | Inject failure at allocation and growth sites in control, workers, libraries and adapters. Verify deterministic rejection/error, rollback, valid old state, accounting and reuse. |
+| Fault | Inject partial work, interrupted syscalls, retryable enter errors, stale handles, invalid transitions, unavailable resources and delayed/failed delivery. Check invariants after recovery. |
+| Shutdown | Close in every relevant state, cancel more than once, complete late with resources attached, and exercise graceful and forced shutdown. Assert final ownership, fd, slot and buffer counts. |
+| Reload | Fail prepare at each reservation, delay or withhold ACK, apply later, overlap pinned generations and shut down in each transaction stage. Check effective routing, trust and release thread. |
+| Sanitizers | ASan and UBSan for lifetime/overflow errors, TSan where inter-thread handoffs are involved. Preserve flags and reports. The kernel can still reference memory outside sanitizer visibility, so require explicit quiescence evidence. |
+| Fuzz | Persistent malformed-input and state-machine corpora, deterministic replay, coverage scope and actual duration. Retain minimized failures and historical negative runs. |
+| Exhaustion | Isolated and simultaneous memory, fd, queue, buffer, handshake, stream, flow and retirement limits. Verify active progress, finite deadlines and recovery without restart. |
+| Security | Defensive fixtures scoped to the milestone's threat and trust boundaries. Record rejection reason, affected scope and collateral work. [Security gates](SECURITY.md#protocol-gates) |
+| Performance | Reproducible paired measurement with preapproved thresholds. Include individual backend-call latency, fair progress and resource high-water marks. [Profiles](PERFORMANCE.md) |
+| Soak | Continuous, time-stamped workload and resource/latency series, including churn, reload and recovery. Preserve interruptions, observation gaps and remaining blockers. [Release soak](PERFORMANCE.md#release-and-soak) |
+
+Keep separate run records for **passed**, **failed/negative**, **skipped/environmentally blocked** and **incomplete**. A negative experiment can establish a design blocker. A passing failure-injection test must show that the expected rejection and recovery actually occurred. Preserve prior results when rerunning a corrected build. Report a required environmentally blocked test against its active task until the named profile runs successfully.
+
+### Lifetime and admission fixtures
+
+At M5.03 pair each ownership-table row with a FakeRing trace and a real-ring case on a capable host. Use return/close instrumentation, fd reuse and lifetime sentinels to observe final cleanup. Cover terminal and intermediate multishot CQEs, a zero-copy result both with and without an advertised notification, linked connect/timeout in either order, a late successful accept/open, cancellation failure, full SQ, CQ backlog, outstanding TLS/relay operations and infrastructure polls. After quiescence require zero owned operations, reconciled leases and no use-after-free, double release or early reuse. A fake injected stale peer handle and a stale completion for an owned operation have distinct expected outcomes. [I/O ownership matrix](INVARIANTS.md#io-ownership-and-quiescence)
+
+At M5.06 use clients that hold every TLS session through a common occupancy checkpoint. Record client handshakes, worker established count, per-peer application-data checks, idle wakeups and continued progress while another admission is rejected. Exercise handle reuse and shrink/regrowth. Use a diagnostic slot-visit counter or trace to catch whole-pool scans at sparse occupancy, due retirement and high load. Compare timed runs without intrusive tracing. [Single-worker profiles](PERFORMANCE.md#baseline-and-qualification-profiles)
+
+For M5–M10 combine fault scheduling with real peers. Test failed reload preparation, unacknowledged publication, stalled versus delayed workers, changing trust against active and idle sessions, socket/stream reuse and shutdown during outstanding work. Reuse the semantic fixture table for every ingress/upstream pair and verify decoded outcomes with independent peers. Keep kernel feature skips and unavailable load profiles visible. [HTTP fixtures](EXCHANGE.md#http-semantic-normalization)

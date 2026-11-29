@@ -86,7 +86,10 @@ std::expected<bool, std::string> ConfigManager::rotate_tickets(TimePoint now) {
     auto next =
         OpenSslTicketKeys::prepare(now, current->policy(), current.get());
     if (!next) {
-      return std::unexpected("cannot prepare TLS ticket keys");
+      return std::unexpected(
+          next.error().code == Errc::Overloaded
+              ? "TLS ticket keys: OpenSSL control arena exhausted"
+              : "cannot prepare TLS ticket keys");
     }
     workers_.retired_tickets_ = std::move(current);
     current = std::move(*next);
@@ -299,7 +302,10 @@ ConfigManager::apply(ParsedConfig parsed) {
   if (tls_enabled(*next)) {
     auto prepared = OpenSslTicketKeys::prepare(Clock::now(), next_generation_);
     if (!prepared) {
-      return std::unexpected("cannot prepare TLS ticket keys");
+      return std::unexpected(
+          prepared.error().code == Errc::Overloaded
+              ? "TLS ticket keys: OpenSSL control arena exhausted"
+              : "cannot prepare TLS ticket keys");
     }
     tickets = std::move(*prepared);
   }
