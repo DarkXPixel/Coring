@@ -1,0 +1,51 @@
+# Performance qualification
+
+This is the acceptance contract for M5–M10. M5.15 owns baseline evidence, each architectural change owns its paired comparison, and M5.13 owns deployment TLS qualification. M10.04 owns the integrated release. Historical local measurements, including L4 loopback, HTTP/1 comparisons and short TLS diagnostics, have the scope recorded with their runs. Deployment SLOs and tolerances still require approval. [Backlog](../TODO.md#active-development-backlog) · [Benchmark commands and runner setup](BENCHMARKING.md)
+
+## Baseline integrity
+
+Capture the original implementation before structural optimization wherever safe. Record the commit, worktree diff or digest, binaries and profile. If the shutdown path makes a scenario unsafe, record the affected path, reason and first eligible revision. Proceed immediately with M5.03. Take the earliest safe comparison baseline once the correction is available. The shipped 64-slot TLS pool cannot run a 65- or 1,024-established-session profile. Record its capacity boundary and collect the first supported result at M5.06. A missing historical observation remains unavailable.
+
+Before each qualifying run, freeze the profile, expected correctness outcomes, numerical objectives, permitted regression, sampling plan and hardware identity. Retain the dated approval with the results. Use equivalent hardware, worker placement, TLS policy, payloads, logging and offered load for Coring, direct-to-backend and any nginx, HAProxy or Envoy comparison. Record meaningful configuration differences and resource limits on every participant.
+
+## Profile manifest
+
+| Record before the run | Required detail |
+| --- | --- |
+| Machines and network | Proxy, load generator and upstream hosts, CPU model, sockets/cores, affinity and worker count, NUMA node and first touch, SMT, frequency/governor, memory, kernel/build, NIC/driver, queues/IRQ affinity, offloads, link speed, path and MTU. Distinguish physical network and loopback runs. |
+| Binary and environment | Revision, dirty diff identity, executable and dependency build IDs, compiler/version, flags, build mode, liburing, actual ring capabilities, TLS backend/provider/options, cgroup hierarchy and limits, CPU set, fd/memlock limits and effective runtime configuration. |
+| Workload | Protocol and direction, routes, backend behavior, request/response and datagram sizes and distribution, connection and stream concurrency, idle fraction, keep-alive, request mix, handshakes/resumption ratio, certificate fixtures, retries, timeouts, reload/rotation schedule and overload stages. Keep secrets out of the report. |
+| Sampling and reproduction | Tool names/versions and commands, load model, offered and achieved rates, warm-up/duration, observations per metric, repetitions, seeds, histogram precision, clocks, instrumentation and overhead, approved SLOs, noise band and recovery criterion. Archive raw samples, counters and exit status by repetition. |
+
+Separate single-worker and multi-worker runs. Measure scaling at 1, 2, 4, 8 and 16 workers where available and identify missing topologies. Exercise CPU-bound, wire-bound, memory-bound and latency-sensitive work separately. An open-loop latency profile measures end-to-end time at fixed offered load, including queued requests and accounting for generator misses. For throughput, report the saturation knee, rejected work and backend ceiling. Use fresh comparable runs for low-overhead timing and for intrusive attribution.
+
+## Baseline and qualification profiles
+
+| Profile and owner | Stimulus and comparisons | Required observation |
+| --- | --- | --- |
+| L4 TCP and HTTP/1 foundation, M5.15/M7.02 | Repeat the existing direct/relay TCP and H1 keep-alive/close fixtures. Run loopback for engineering comparisons and physical networking for deployment. Compare equal payload, core count and upstream. | Throughput, useful bytes, cycles, copy ratio, density and latency. Keep historical loopback numbers and the deferred physical-NIC run separately identified. |
+| Connection and stream density, M5.02/M5.05 and M8/M10 | Measure an idle daemon, a known number of established idle connections, the same population exchanging traffic and a fixed connection population with varied active streams. Record high water, drain, regrowth and returns. | Report incremental RSS and charged bytes per connection/stream alongside whole-process values, faults, allocator peaks and fragmentation. |
+| Single-worker TLS occupancy, M5.06 | Pin one worker. Fund process memory, fd/buffer credits and independent clients for each of 63, 64, 65 and 1,024 simultaneous established sessions. Keep the cohort open, exchange identifiable application data on every peer, interleave active traffic, suspend and wake an idle cohort. Disconnect/reuse slots, change segment population and exhaust a configured admission boundary. | Client and worker high-water counts agree at the same instant. Every admitted peer eventually exchanges its expected data within the profile deadline. Record progress distribution, classified rejection, handle stability and stale rejection, slot visits on admission/wake/expiry/retire/reap, and peak ledger use. No serving pass scans the entire pool. These are regression occupancies. An unfunded case stays open. |
+| Mixed TLS and indivisible calls, M5.07/M5.10/M5.13 | Separate full and resumed handshakes, then combine them with established records, both proxy hops, KeyUpdate, failures, reload, pressure and allocator fragmentation. Keep the existing short loopback harness as a diagnostic control. Use the approved target manifest for qualification. | Measure whole-iteration service, phase time and individual crypto, protocol-library and allocator calls. Correlate CPU, off-CPU waits, backlog and timer lateness. Compare throughput and latency on identical backend workloads. [Historical mixed profile](../TODO.md#proposed-qualification-profile) |
+| Reload, overload and recovery, M5.08/M6.04 | With external open-loop traffic, ramp through soft/hard limits, burst, sustain pressure and recover below the low watermark. Repeat slow peers, delayed ACK, trust/cert rotations and simultaneous pool exhaustion. For kept-listener reloads include the documented 70%-of-saturation workload. | Count errors, resets, admissions, worker-generation lag, peak retained bytes and latency during transitions. Measure elapsed time from removal of overload to sustained restoration of the preregistered service level. |
+| UDP and multiplexed protocols, M8–M10 | Vary flow/stream concurrency independently of connections. Exercise small and MTU-sized datagrams, H2/H3 record and control work, path changes and mixed TCP/UDP/HTTP load. Pin the traffic matrix and wire accounting assumptions. | Packets/s, delivered goodput, fair progress across owners, aggregate UDP quotas, compression/retransmission memory and stream tails. |
+
+## Metrics and regression decisions
+
+| Metric | Measurement |
+| --- | --- |
+| Transport efficiency | L4 application Gbit/s and packets/s. Record RX/TX and wire overhead separately. Report CPU cycles per useful byte and CPU seconds per delivered gigabit, with active cores and load-generator headroom. |
+| HTTP and TLS throughput | Completed requests/s/core, full and resumed handshakes/s/core separately, and record application bytes/s/core. Count failed or rejected work independently. |
+| Density and memory stability | Incremental RSS/idle connection, charged and resident bytes/active connection and per active stream. Track RSS, cgroup usage, retained bytes/blocks, allocator counts, peaks, largest free extent, fragmentation and fd counts over time. |
+| Latency and scheduling | External request p50/p95/p99/p99.9, worker service p50/p99/p99.9/p99.99, timer-lateness percentiles and maximum. Record wall iteration and intentionally idle wait separately. Existing loop histograms provide bucket upper bounds. |
+| Recovery, scaling and copies | Time to restore service, reload errors/resets and latency spikes, throughput at N workers divided by N times single-worker throughput, and bytes copied per useful byte transferred. State the observed copy boundaries, including lease-to-chunk and TLS staging. |
+
+Report each quantile's sample count, order rank, tail population, time window and uncertainty across independent repetitions. Choose the observation count and required precision before the run. If a tail is too sparse or histogram resolution too coarse, report the observed range or bucket bound and leave the gate open. Avoid pooling warm-up, idle waits or dissimilar scenarios into endpoint latency.
+
+Compare every structural change with its applicable pinned baseline. Preserve raw successes, regressions and negative controls. Investigate regressions by measured cause, fix them or obtain explicit approval of a quantified trade-off before a fresh qualification. Unexplained worker-latency violations block closure, including a single indivisible call that breaks the approved contract. Cooperative scheduling on general-purpose Linux supplies an empirical latency contract. A hard real-time bound would require a different guarantee. A short diagnostic, a skipped run or passing functional tests cannot establish deployment performance.
+
+## Release and soak
+
+M7 retains its scoped hardening soak. M10 requires a separate continuous seven-day integrated run on approved hardware, with simultaneous TCP relay, UDP relay, H1, H2 and H3 and all nine HTTP ingress/upstream pairings. Preregister workload proportions, connection/stream counts, idle intervals, reload/rotation and recovery schedule, failure expectations, sample coverage and tolerable bounds before starting.
+
+Collect RSS, ledger usage and available reserve, fd count, retired generations, retained allocator charges and growth, deferred frees, connections, streams, worker and request latency, timer lateness, errors, resets, admission rejections, reload outcomes and recovery time throughout. Compare steady, peak and drained windows. Investigate trends and account for every discontinuity. Incomplete capture or unexplained growth of memory, fds, queues or retired resources blocks release. [Release matrix](ROADMAP.md#m10--quic-http3-and-release) · [Evidence categories](TESTING.md#qualification-evidence)
