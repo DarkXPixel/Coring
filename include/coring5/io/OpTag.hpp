@@ -81,6 +81,10 @@ inline constexpr uint8_t kAuxWorker =
 // separately; the second cancel carries this aux so the two CQEs can be told
 // apart in traces. Both count as in-flight (I2).
 inline constexpr uint8_t kAuxPeer = 2;
+inline constexpr uint8_t kAuxMailboxCancel = 3;
+inline constexpr uint8_t kAuxTickCancel = 4;
+inline constexpr uint8_t kAuxLookupCancel = 5;
+inline constexpr uint8_t kAuxDialCancel = 6;
 inline constexpr uint8_t kAuxMax = 7;
 
 struct OpTag {

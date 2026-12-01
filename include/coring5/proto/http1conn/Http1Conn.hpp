@@ -55,6 +55,7 @@ private:
   void log_request(const Http1::RequestOutcome &outcome) noexcept;
   void select_route(const Http1::RequestHead &head) noexcept;
   void apply_response(Exchange &ex) noexcept;
+  bool stop_if_closing(IoContext &ctx);
   void sync(IoContext &ctx);
   void arm_deadline(IoContext &ctx);
 

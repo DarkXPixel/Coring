@@ -95,6 +95,7 @@ public:
 
   // Idempotent. Starts the cancel/close sequence; completes asynchronously.
   void close(IoContext &ctx, Errc why);
+  [[nodiscard]] bool retry_cancels(IoContext &ctx);
 
   // I2: count a submission only if it was actually queued.
   [[nodiscard]] bool counted(bool queued, unsigned n = 1) noexcept {
@@ -125,15 +126,19 @@ public:
 private:
   void finish(IoContext &ctx);
   // Counted cancel of every request on `fd`; shutdown(2) if the SQ is full.
-  void cancel_side(IoContext &ctx, int fd, uint8_t aux);
+  bool cancel_side(IoContext &ctx, int fd, uint8_t aux);
 
   FdOwner fd_;
   FdOwner peer_;
   OpKind lookup_{OpKind::Nop};
   TimerNode timer_;
+  CancelQueue<ConnRef>::Node cancel_retry_;
   ConnRef self_{};
   State state_{State::Active};
   uint16_t inflight_{0};
+  bool retry_primary_{false};
+  bool retry_peer_{false};
+  bool retry_lookup_{false};
 };
 
 template <class T>

@@ -450,3 +450,29 @@ TEST(L4, ListenerNeedsAnExistingUpstream) {
   ASSERT_TRUE(ok) << ok.error();
   EXPECT_TRUE(validate_config(*ok));
 }
+
+TEST(M503L4, ForcedShutdownReapsBackpressuredRelay) {
+  CORING5_REQUIRE_RING();
+  Backend backend([](int fd) {
+    FdOwner peer(fd);
+    const std::string block(64 * 1024, 'r');
+    while (::send(fd, block.data(), block.size(), MSG_NOSIGNAL) > 0) {
+    }
+  });
+  Stack s;
+  ASSERT_EQ(s.start(l4_config(1, addr(backend.port()))), "");
+  Client client(s.port());
+  ASSERT_TRUE(client.connected());
+  ASSERT_EQ(client.recv_n(1), "r");
+  ASSERT_TRUE(wait_until([&] {
+    return s.sum(&WorkerMetrics::relay_pauses) != 0 &&
+           s.sum(&WorkerMetrics::relay_chunks_in_use) != 0;
+  }));
+  s.workers.shutdown(0ms);
+  s.workers.shutdown(0ms);
+  EXPECT_EQ(s.sum(&WorkerMetrics::conns_live), 0U);
+  EXPECT_EQ(s.sum(&WorkerMetrics::relay_chunks_in_use), 0U);
+  EXPECT_EQ(s.sum(&WorkerMetrics::buffers_free), 256U);
+  EXPECT_EQ(s.sum(&WorkerMetrics::stale_events), 0U);
+  EXPECT_FALSE(Client(s.port()).connected());
+}

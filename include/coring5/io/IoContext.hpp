@@ -7,6 +7,7 @@
 
 #include "coring5/base/Types.hpp"
 #include "coring5/config/Snapshot.hpp"
+#include "coring5/io/CancelQueue.hpp"
 #include "coring5/io/RingSeam.hpp"
 #include "coring5/io/TimerWheel.hpp"
 #include "coring5/mem/ChunkPool.hpp"
@@ -58,6 +59,7 @@ struct IoContext {
   const StaticRoots *static_roots{};
   IdleUpstreams *idle_upstreams{nullptr};
   AccessLogRing *access_log{nullptr}; // optional, this worker is sole producer
+  CancelQueue<ConnRef> *cancel_retries{nullptr};
 };
 
 } // namespace Coring5

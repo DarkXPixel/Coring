@@ -6,17 +6,20 @@
 #include <algorithm>
 #include <cerrno>
 #include <csignal>
+#include <cstdio>
 #include <format>
 #include <new>
 #include <pthread.h>
 #include <sched.h>
+#include <unistd.h>
 
 namespace Coring5 {
 
 namespace {
 
 constexpr uint32_t kMaxListenersPerWorker = 1024;
-constexpr Millis kHardStopGrace{5000}; // after the drain deadline
+constexpr OpTag mailbox_tag = OpTag::make(OpKind::Mailbox, 0, 0);
+constexpr OpTag tick_tag = OpTag::make(OpKind::Tick, 0, 0);
 
 bool pin_to_cpu(int cpu) {
   constexpr std::size_t cpu_limit = 4096; // same as the config CPU ID limit
@@ -53,7 +56,17 @@ BasicWorker<RingT, BufferRingT>::BasicWorker(WorkerInit init)
 
 template <class RingT, class BufferRingT>
 BasicWorker<RingT, BufferRingT>::~BasicWorker() {
-  // Explicit order: connections (fds, timer nodes) first, ring last.
+  if ((initialized_ && !done_) || tick_armed_ || mailbox_armed_) {
+    fail_stop("worker_teardown", Error{Errc::Internal});
+  }
+  // A pre-arming init failure may still have a registered, unused group.
+  if (buffers_ && !done_) {
+    recovery_deadline_.arm(kIoRecoveryGrace);
+    if (auto result = buffers_->unregister(); !result) {
+      fail_stop("startup_unregister", result.error());
+    }
+  }
+  // Slots detach from their backing pools before those pools are released.
   connections_.reset();
   listeners_.reset();
   exchanges_.reset(); // returns body chunks: before chunks_/stage_ go away
@@ -62,10 +75,9 @@ BasicWorker<RingT, BufferRingT>::~BasicWorker() {
   chunks_ = ChunkPool{};
   ctx_.reset();
   timers_.reset();
-  buffers_.reset();
   ring_.reset();
-  // All TLS leases have returned. Keep their wire buffers mapped through
-  // ring teardown, including the worker's forced-stop fallback.
+  buffers_.reset();
+  // All TLS leases have returned before releasing the backing arena.
   if (tls_) {
     tls_.reset();
     (void)stop_openssl_worker();
@@ -106,7 +118,7 @@ std::expected<void, std::string> BasicWorker<RingT, BufferRingT>::init() {
         "worker {}: buffer ring failed ({}, errno {})", init_.id.value,
         to_string(bufs.error().code), bufs.error().sys));
   }
-  buffers_ = std::make_unique<BufferRingT>(std::move(*bufs));
+  buffers_ = std::move(*bufs);
 
   timers_ = std::make_unique<TimerWheel>(
       Clock::now(), std::chrono::duration_cast<Nanos>(init_.runtime.tick),
@@ -175,30 +187,33 @@ std::expected<void, std::string> BasicWorker<RingT, BufferRingT>::init() {
   // protocol without listeners gets capacity 0 and costs no memory.
   connections_ = std::make_unique<ConnPools>(init_.runtime.pool_capacity);
   ctx_->closed.reserve(connections_->total_capacity());
+  closed_listeners_.reserve(kMaxListenersPerWorker);
+  ctx_->cancel_retries = &connection_cancels_;
 
   tick_ts_ = to_timespec(init_.runtime.tick);
   arm_mailbox();
   arm_tick();
+  initialized_ = true;
   if (!mailbox_armed_ || !tick_armed_) {
+    abort_start();
     return std::unexpected(std::format(
         "worker {}: cannot queue initial ring operations", init_.id.value));
   }
   set(init_.metrics->buffers_free, buffers_->free_count());
-  initialized_ = true;
   return {};
 }
 
 template <class RingT, class BufferRingT>
 void BasicWorker<RingT, BufferRingT>::arm_mailbox() {
-  mailbox_armed_ = ring_->poll_multishot(init_.mailbox->event_fd(),
-                                         OpTag::make(OpKind::Mailbox, 0, 0));
+  mailbox_armed_ =
+      ring_->poll_multishot(init_.mailbox->event_fd(), mailbox_tag);
 }
 
 template <class RingT, class BufferRingT>
 void BasicWorker<RingT, BufferRingT>::arm_tick() {
   // If the SQ is full this stays false and run() retries on the next iteration;
   // the worker never terminates because of SQ exhaustion (invariant I7).
-  tick_armed_ = ring_->timeout(&tick_ts_, OpTag::make(OpKind::Tick, 0, 0));
+  tick_armed_ = ring_->timeout(&tick_ts_, tick_tag);
 }
 
 template <class RingT, class BufferRingT>
@@ -206,20 +221,39 @@ void BasicWorker<RingT, BufferRingT>::run() {
   if (!initialized_) {
     return;
   }
-  while (!done_) {
-    run_once();
+  try {
+    while (!done_) {
+      run_once();
+    }
+  } catch (...) {
+    // A dispatch exception may leave a partially processed CQ batch. It
+    // cannot be replayed and the owners must survive until process exit.
+    fail_stop("serving_exception", Error{Errc::Internal});
   }
+}
+
+template <class RingT, class BufferRingT>
+void BasicWorker<RingT, BufferRingT>::abort_start() {
+  ctx_->now = Clock::now();
+  begin_shutdown(Shutdown{Millis{0}});
+  check_shutdown_progress();
+  run();
 }
 
 template <class RingT, class BufferRingT>
 void BasicWorker<RingT, BufferRingT>::run_once() {
   // Neither exchange nor TLS continuations need another CQE to run.
   const bool ready = exchanges_->has_ready() || (tls_ && tls_->has_ready());
-  auto r = ready ? ring_->submit_nowait() : ring_->submit_and_wait(1);
+  auto r = ready || !connection_cancels_.empty() || !listener_cancels_.empty()
+               ? ring_->submit_nowait()
+           : phase_ != Phase::Running || !tick_armed_
+               ? ring_->submit_and_wait_bounded()
+               : ring_->submit_and_wait(1);
   if (!r) {
     const int err = r.error().sys;
-    if (err != EINTR && err != EBUSY && err != EAGAIN) {
-      std::terminate(); // unrecoverable ring failure: supervisor restarts us
+    if (!(err == EBADR && ring_->lost_entries()) && err != EINTR &&
+        err != EBUSY && err != EAGAIN) {
+      fail_stop("ring_enter", r.error());
     }
     // Retryable: do NOT skip the rest of the iteration. EBUSY means the
     // kernel could not flush CQ-overflow entries or accept more work until
@@ -234,6 +268,14 @@ void BasicWorker<RingT, BufferRingT>::run_once() {
 
   const unsigned n = ring_->reap([this](const Cqe &c) { dispatch(c); });
   inc(init_.metrics->cqes, n);
+  ownership_error_ |= ring_->lost_entries();
+  if (ownership_error_ && phase_ == Phase::Running) {
+    begin_shutdown(Shutdown{Millis{0}});
+  }
+  process_inbox();
+  if (std::exchange(tick_ready_, false)) {
+    process_tick();
+  }
 
   timers_->advance(t0, [this](TimerNode &node) {
     if (!connections_->on_timer(*ctx_, node.pool, node.owner, node.kind)) {
@@ -254,16 +296,22 @@ void BasicWorker<RingT, BufferRingT>::run_once() {
     });
   }
 
-  if (!tick_armed_) {
-    arm_tick();
+  if (phase_ == Phase::Stopping) {
+    stop_infrastructure();
   }
-  if (!mailbox_armed_) {
-    arm_mailbox();
-  }
+  (void)retry_cancels();
   reap_closed();
   retire_tls_if_idle();
   buffers_->publish(); // one tail store per iteration
   check_shutdown_progress();
+  if (phase_ != Phase::Stopping) {
+    if (!tick_armed_) {
+      arm_tick();
+    }
+    if (!mailbox_armed_) {
+      arm_mailbox();
+    }
+  }
 
   inc(init_.metrics->loop_iterations);
   set(init_.metrics->buffers_free, buffers_->free_count());
@@ -289,11 +337,18 @@ void BasicWorker<RingT, BufferRingT>::dispatch(const Cqe &cqe) {
     on_mailbox(cqe);
     return;
   case OpKind::Tick:
-    on_tick();
+    on_tick(cqe);
     return;
   case OpKind::Nop:
     return; // placeholder SQE (see Ring::connect_with_timeout): no owner
   case OpKind::Cancel:
+    if (cqe.tag.aux() == kAuxMailboxCancel || cqe.tag.aux() == kAuxTickCancel) {
+      auto &pending =
+          cqe.tag.aux() == kAuxMailboxCancel ? mailbox_cancel_ : tick_cancel_;
+      ownership_error_ |= !pending || cqe.more();
+      pending = false;
+      return;
+    }
     if (cqe.tag.aux() == kAuxWorker) {
       on_listener_cancel(cqe);
       return;
@@ -312,9 +367,14 @@ void BasicWorker<RingT, BufferRingT>::on_connection_cqe(const Cqe &cqe) {
   if (cqe.has_buffer()) {
     lease = buffers_->take(cqe.buffer_id(),
                            cqe.res > 0 ? static_cast<uint32_t>(cqe.res) : 0U);
+    ownership_error_ |= !lease.valid();
   }
   if (!connections_->on_cqe(*ctx_, cqe, lease)) [[unlikely]] {
-    inc(init_.metrics->stale_events); // invariant I3/I4 violated: a bug
+    inc(init_.metrics->stale_events); // invariant I3/I4 violated
+    ownership_error_ = true;
+    if (cqe.tag.kind() == OpKind::FileOpen && cqe.res >= 0) {
+      ::close(cqe.res);
+    }
   }
 }
 
@@ -322,8 +382,9 @@ template <class RingT, class BufferRingT>
 void BasicWorker<RingT, BufferRingT>::on_accept(const Cqe &cqe) {
   const Handle lh = cqe.tag.handle();
   ListenerSlot *slot = listeners_->get(lh);
-  if (slot == nullptr) [[unlikely]] {
+  if (slot == nullptr || !slot->accept_armed) [[unlikely]] {
     inc(init_.metrics->stale_events);
+    ownership_error_ = true;
     if (cqe.res >= 0) {
       ::close(cqe.res);
     }
@@ -373,42 +434,66 @@ template <class RingT, class BufferRingT>
 void BasicWorker<RingT, BufferRingT>::on_listener_cancel(const Cqe &cqe) {
   const Handle lh = cqe.tag.handle();
   ListenerSlot *slot = listeners_->get(lh);
-  if (slot == nullptr) [[unlikely]] {
+  if (slot == nullptr || !slot->cancel_pending || cqe.more()) [[unlikely]] {
     inc(init_.metrics->stale_events);
+    ownership_error_ = true;
     return;
   }
+  slot->cancel_pending = false;
   --slot->pending_ops; // -ENOENT/-EALREADY are fine: accept had already ended
   maybe_free_listener(lh, *slot);
 }
 
 template <class RingT, class BufferRingT>
 void BasicWorker<RingT, BufferRingT>::on_mailbox(const Cqe &cqe) {
-  if (cqe.res >= 0) {
-    inbox_.clear();
-    init_.mailbox->drain(inbox_);
-    for (auto &m : inbox_) {
-      if (auto *a = std::get_if<ApplyConfig>(&m)) {
-        apply(*a);
-      } else if (auto *s = std::get_if<Shutdown>(&m)) {
-        begin_shutdown(*s);
-      } else if (const auto *tickets = std::get_if<ApplyTickets>(&m)) {
-        tickets_.keys = tickets->keys;
-        tickets->ack->complete(phase_ == Phase::Running);
-      } else {
-        prepare_tls(std::get<PrepareTls>(m));
-      }
-    }
-    inbox_.clear();
+  if (!mailbox_armed_) [[unlikely]] {
+    ownership_error_ = true;
+    return;
+  }
+  if (cqe.res >= 0 && phase_ != Phase::Stopping) {
+    inbox_ready_ = true;
   }
   if (!cqe.more()) {
     mailbox_armed_ = false;
-    arm_mailbox(); // multishot poll ended: re-arm (retried by run() if SQ full)
   }
 }
 
 template <class RingT, class BufferRingT>
-void BasicWorker<RingT, BufferRingT>::on_tick() {
+void BasicWorker<RingT, BufferRingT>::process_inbox() {
+  if (!std::exchange(inbox_ready_, false)) {
+    return;
+  }
+  init_.mailbox->drain(inbox_);
+  for (auto &m : inbox_) {
+    if (auto *a = std::get_if<ApplyConfig>(&m)) {
+      apply(*a);
+    } else if (auto *s = std::get_if<Shutdown>(&m)) {
+      begin_shutdown(*s);
+    } else if (const auto *tickets = std::get_if<ApplyTickets>(&m)) {
+      tickets_.keys = tickets->keys;
+      tickets->ack->complete(phase_ == Phase::Running);
+    } else {
+      prepare_tls(std::get<PrepareTls>(m));
+    }
+  }
+  inbox_.clear();
+}
+
+template <class RingT, class BufferRingT>
+void BasicWorker<RingT, BufferRingT>::on_tick(const Cqe &cqe) {
+  if (!tick_armed_ || cqe.more()) [[unlikely]] {
+    ownership_error_ = true;
+    return;
+  }
   tick_armed_ = false;
+  tick_ready_ = true;
+}
+
+template <class RingT, class BufferRingT>
+void BasicWorker<RingT, BufferRingT>::process_tick() {
+  if (phase_ == Phase::Stopping) {
+    return;
+  }
   if (openssl_retired_) {
     openssl_retired_ = !reclaim_openssl_worker(init_.id.value);
   }
@@ -422,7 +507,6 @@ void BasicWorker<RingT, BufferRingT>::on_tick() {
       arm_accept(h, s);
     }
   });
-  arm_tick();
 }
 
 // ----------------------------------------------------------------- control
@@ -493,6 +577,9 @@ void BasicWorker<RingT, BufferRingT>::apply(ApplyConfig &msg) {
         remove_listener(h, *listeners_->get(h));
       }
     }
+    // Control messages are applied after advancing the entire CQ batch.
+    // Reclaim removed listeners with no accept/cancel pins before adding.
+    reap_listeners();
     for (auto &lf : msg.add) {
       auto [h, slot] =
           listeners_->template create<ListenerSlot>(lf.id, std::move(lf.fd));
@@ -522,9 +609,11 @@ void BasicWorker<RingT, BufferRingT>::begin_shutdown(const Shutdown &msg) {
   if (phase_ != Phase::Running) {
     return;
   }
+  const auto drain = drain_budget(msg.drain_timeout);
+  recovery_deadline_.arm(drain + kIoRecoveryGrace + Millis{500});
   phase_ = Phase::Draining;
+  drain_deadline_ = io_deadline_after(Clock::now(), drain);
   idle_upstreams_.stop();
-  drain_deadline_ = ctx_->now + msg.drain_timeout;
   listeners_->for_each(
       [this](Handle h, ListenerSlot &s) { remove_listener(h, s); });
   connections_->begin_drain_all(*ctx_);
@@ -565,9 +654,12 @@ void BasicWorker<RingT, BufferRingT>::remove_listener(Handle h,
     // The cancel has its own CQE and counts as pending (same rule as I2).
     if (ring_->cancel_fd(slot.fd.get(),
                          OpTag::make(OpKind::Cancel, h, kAuxWorker))) {
+      slot.cancel_pending = true;
       ++slot.pending_ops;
     } else {
-      ::shutdown(slot.fd.get(), SHUT_RD); // makes the pending accept fail
+      slot.cancel_retry.ref = h;
+      listener_cancels_.push(slot.cancel_retry);
+      (void)::shutdown(slot.fd.get(), SHUT_RD);
     }
   }
   maybe_free_listener(h, slot);
@@ -577,7 +669,8 @@ template <class RingT, class BufferRingT>
 void BasicWorker<RingT, BufferRingT>::maybe_free_listener(Handle h,
                                                           ListenerSlot &slot) {
   if (slot.removing && slot.pending_ops == 0) {
-    listeners_->destroy(h); // FdOwner closes the listening socket here
+    slot.cancel_retry.unlink();
+    closed_listeners_.push_back(h);
   }
 }
 
@@ -594,7 +687,16 @@ void BasicWorker<RingT, BufferRingT>::drain_exchanges() {
 }
 
 template <class RingT, class BufferRingT>
+void BasicWorker<RingT, BufferRingT>::reap_listeners() {
+  for (const Handle h : closed_listeners_) {
+    listeners_->destroy(h);
+  }
+  closed_listeners_.clear();
+}
+
+template <class RingT, class BufferRingT>
 void BasicWorker<RingT, BufferRingT>::reap_closed() {
+  reap_listeners();
   if (ctx_->closed.empty()) {
     return;
   }
@@ -620,18 +722,130 @@ void BasicWorker<RingT, BufferRingT>::check_shutdown_progress() {
   if (phase_ == Phase::Running) {
     return;
   }
-  const auto now = ctx_->now;
-  if (phase_ == Phase::Draining && now >= drain_deadline_) {
+  const auto now = Clock::now();
+  if (phase_ == Phase::Draining &&
+      (ownership_error_ || now >= drain_deadline_)) {
     phase_ = Phase::Stopping;
     connections_->close_all(*ctx_, Errc::Timeout);
   }
-  if (connections_->live() == 0 && listeners_->live() == 0 &&
-      !exchanges_->has_ready() && exchanges_->live() == 0) {
-    done_ = true;
-  } else if (phase_ == Phase::Stopping &&
-             now >= drain_deadline_ + kHardStopGrace) {
-    done_ = true; // cancels did not complete in time: leave it to ring teardown
+  if (connections_->live() == 0) {
+    phase_ = Phase::Stopping;
   }
+  if (phase_ != Phase::Stopping) {
+    return;
+  }
+
+  stop_infrastructure();
+  const bool owners_drained =
+      connections_->live() == 0 && listeners_->live() == 0 && !tick_armed_ &&
+      !mailbox_armed_ && !tick_cancel_ && !mailbox_cancel_ &&
+      !exchanges_->has_ready() && exchanges_->live() == 0 &&
+      (!tls_ || (!tls_->has_ready() && tls_->live() == 0)) &&
+      chunks_.in_use() == 0 && stage_.in_use() == 0 &&
+      buffers_->free_count() == buffers_->count();
+  const bool queues_empty = ring_->queues_drained();
+  if (owners_drained && !ownership_error_ && queues_empty) {
+    const auto result = buffers_->unregister();
+    if (result) {
+      done_ = true;
+      return;
+    }
+    unregister_error_ = result.error();
+  }
+  if (Clock::now() >= io_deadline_after(drain_deadline_, kIoRecoveryGrace)) {
+    if (ownership_error_) {
+      fail_stop("ownership_integrity", Error{Errc::Internal});
+    }
+    if (!owners_drained) {
+      fail_stop("outstanding_owners", Error{Errc::Timeout});
+    }
+    if (!queues_empty) {
+      fail_stop("transport_queues", Error{Errc::Timeout});
+    }
+    fail_stop("buffer_unregister", unregister_error_);
+  }
+}
+
+template <class RingT, class BufferRingT>
+[[noreturn]] void
+BasicWorker<RingT, BufferRingT>::fail_stop(const char *predicate,
+                                           Error error) const noexcept {
+  char diagnostic[512];
+  int connection_ops = -1;
+  // Full accounting is useful on small profiles. Keep fatal diagnostics
+  // bounded even at the maximum number of configured connection slots.
+  if (connections_ && connections_->total_capacity() <= 4096) {
+    connection_ops = 0;
+    connections_->for_each_pool([&](auto &pool) {
+      connection_ops += static_cast<int>(pool.inflight_ops());
+    });
+  }
+  unsigned listener_ops = 0;
+  if (listeners_) {
+    listeners_->for_each(
+        [&](Handle, ListenerSlot &s) { listener_ops += s.pending_ops; });
+  }
+  const int infrastructure_ops =
+      tick_armed_ + mailbox_armed_ + tick_cancel_ + mailbox_cancel_;
+  std::snprintf(
+      diagnostic, sizeof(diagnostic),
+      "coring5: fail-stop worker=%u predicate=%s category=%s errno=%d "
+      "group=%u available=%u total=%u pending=%u connections=%u listeners=%u "
+      "exchanges=%u tls=%u stage=%u chunks=%u "
+      "connection_ops=%d listener_ops=%u infrastructure_ops=%d "
+      "tick=%d mailbox=%d tick_cancel=%d mailbox_cancel=%d ownership_error=%d "
+      "unregister_errno=%d\n",
+      static_cast<unsigned>(init_.id.value), predicate,
+      to_string(error.code).data(), error.sys,
+      buffers_ ? static_cast<unsigned>(buffers_->bgid()) : 0,
+      buffers_ ? buffers_->free_count() : 0, buffers_ ? buffers_->count() : 0,
+      buffers_ ? buffers_->pending_count() : 0,
+      connections_ ? connections_->live() : 0,
+      listeners_ ? listeners_->live() : 0, exchanges_ ? exchanges_->live() : 0,
+      tls_ ? tls_->live() : 0, stage_.in_use(), chunks_.in_use(),
+      connection_ops, listener_ops, infrastructure_ops, tick_armed_,
+      mailbox_armed_, tick_cancel_, mailbox_cancel_, ownership_error_,
+      unregister_error_.sys);
+  io_fail_stop(diagnostic);
+}
+
+template <class RingT, class BufferRingT>
+void BasicWorker<RingT, BufferRingT>::stop_infrastructure() {
+  if (mailbox_armed_ && !mailbox_cancel_issued_) {
+    mailbox_cancel_issued_ = mailbox_cancel_ = ring_->cancel_tag(
+        mailbox_tag, OpTag::make(OpKind::Cancel, 0, 0, kAuxMailboxCancel));
+  }
+  if (tick_armed_ && !tick_cancel_issued_) {
+    tick_cancel_issued_ = tick_cancel_ = ring_->cancel_tag(
+        tick_tag, OpTag::make(OpKind::Cancel, 0, 0, kAuxTickCancel));
+  }
+}
+
+template <class RingT, class BufferRingT>
+unsigned BasicWorker<RingT, BufferRingT>::retry_cancels() {
+  constexpr unsigned budget = 32;
+  const unsigned listener_visits =
+      listener_cancels_.run(budget, [this](Handle h) {
+        auto *slot = listeners_->get(h);
+        if (!slot || !slot->accept_armed) {
+          return true;
+        }
+        if (!ring_->cancel_fd(slot->fd.get(),
+                              OpTag::make(OpKind::Cancel, h, kAuxWorker))) {
+          return false;
+        }
+        slot->cancel_pending = true;
+        ++slot->pending_ops;
+        return true;
+      });
+  const unsigned connection_visits =
+      connection_cancels_.run(budget, [this](ConnRef ref) {
+        return connections_->visit(ref.pool, [&](auto &pool) {
+          auto *conn = pool.get(ref.handle);
+          return !conn || conn->core.retry_cancels(*ctx_);
+        });
+      });
+  return listener_visits + connection_visits;
 }
 
 template class BasicWorker<IoRing, IoBufferRing>;

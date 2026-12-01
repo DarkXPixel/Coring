@@ -67,13 +67,14 @@ Use the Coring5 debug preset, `ctest -R` or `-L`, `--no-tests=error`, `--output-
 
 ## 3. What is not covered yet (priorities)
 
-1. Extend the shipped FakeRing seam and real-ring suite with the forced-shutdown ownership matrix in M5.03.
-2. Per-state client-disconnect table for every connection type.
-3. Control server (malformed commands, slow client, wrong uid).
-4. Failure injection for `Ring::create` (blocked syscall) → `Daemon::start`
+The M5.03 real-ring ownership requirement is satisfied by the archived runs on the approved physical CachyOS host and the Linux 6.1.176 minimum-kernel KVM run. The accepted source and matching host artifacts are recorded in TODO. The Real ring evidence requirements below remain in force for lifetime-sensitive changes. [Approved deployment profile](OPERATIONS.md#approved-deployment-profile) · [M5.03 evidence](../TODO.md#m5-03)
+
+1. Per-state client-disconnect table for every connection type.
+2. Control server (malformed commands, slow client, wrong uid).
+3. Failure injection for `Ring::create` (blocked syscall) → `Daemon::start`
    error message. (`EPERM` mapped to `Unsupported` is exercised accidentally in
    sandboxes; add an explicit test.)
-5. Kernel matrix (6.1 LTS, current).
+4. Kernel matrix (6.1 LTS, current) for support coverage.
 
 <a id="4-fakering--the-deterministic-lifecycle-harness-to-build-in-m1"></a>
 
@@ -106,6 +107,14 @@ The verification properties for complete schedules are listed below.
 6. fd ownership reconciles using the harness and real-ring fd observations
 
 Reduce failures to a seed + a printed CQE trace.
+
+Run the M5.03 scenarios with `ctest -R '^M503' --no-tests=error --output-on-failure`. FakeRing's transport predicate checks the SQ, visible CQ and simulated overflow. Its independent outstanding tag ledger validates terminal identity and inspects closed connections at the CQ boundary before reap. The missing tick pin negative control shows that the worker would otherwise complete despite an externally observed outstanding request. FakeBufferRing models kernel selection separately from lease acquisition, release and tail publication. Delayed provided receives are selected before CQ dispatch without a temporary lease.
+
+The HTTP/1, L4 and TLS cases inspect live fds and backing storage through delayed terminal events. The L4 case scripts a short enter of the linked connect/timeout pair. Forked tests cover missing completion, lost ownership, a blocked recovery iteration, serving exception, fatal enter, persistent unregister errno and blocked or closed stderr. Success in these tests means the expected emergency exit code or watchdog signal, separately from ordinary teardown. Fixture recovery in the fake has a bounded number of batches and can safely dispose of an incomplete test because it has no real kernel borrowers.
+
+Real-ring cases cover partial startup, active HTTP/1, relay and TLS shutdown, SIGTERM and admin drain with full stderr, and raw-ring operations including fragmented multishot receive and SEND_ZC results with and without notifications. They also observe empty transport queues with a live request, including the explicit fallback mode. Kernel lost entries and partial linked-pair consumption are exercised in the controlled seam rather than injected into real memory or real kernel queues. [Operation matrix](INVARIANTS.md#io-ownership-and-quiescence) · [Run evidence](../TODO.md#m5-03)
+
+The upstream dial regression splits a queued pair at a submit boundary. FakeRing reports the orphan timeout as EINVAL independently of the worker's ownership ledger. A real-ring fixture submits both the intact and split pair while retaining both owners. The worker tests cover expiry versus success, cancellation failure and a full SQ. Startup subprocess tests distinguish ordinary rollback, supervisor-free SIGKILL while a worker remains blocked, and successful disarming. Fixture teardown detaches destruction observers after a test exception.
 
 ### 4.1 Design model for the Exchange layer
 

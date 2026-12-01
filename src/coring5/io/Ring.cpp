@@ -73,6 +73,10 @@ Result<std::unique_ptr<Ring>> Ring::create(const RingConfig &cfg) {
     return unexpected_error(blocked ? Errc::Unsupported : Errc::Internal, -rc);
   }
   r->initialized_ = true;
+  constexpr unsigned required = IORING_FEAT_NODROP | IORING_FEAT_EXT_ARG;
+  if ((r->ring_.features & required) != required) {
+    return unexpected_error(Errc::Unsupported, EOPNOTSUPP);
+  }
   r->caps_.defer_taskrun = defer;
   probe_ops(r->ring_, r->caps_);
   return r;
@@ -84,11 +88,18 @@ Ring::~Ring() {
   }
 }
 
+void Ring::submit_for_space() noexcept {
+  const int rc = io_uring_submit(&ring_);
+  if (rc < 0 && rc != -EINTR && rc != -EAGAIN && rc != -EBUSY && rc != -EBADR) {
+    submit_error_ = -rc;
+  }
+}
+
 io_uring_sqe *Ring::sqe() noexcept {
   io_uring_sqe *s = io_uring_get_sqe(&ring_);
   if (s == nullptr) [[unlikely]] {
     ++sq_full_;
-    (void)io_uring_submit(&ring_); // drains the SQ into the kernel
+    submit_for_space();
     s = io_uring_get_sqe(&ring_);
   }
   return s;
@@ -239,14 +250,15 @@ bool Ring::connect(int fd, const sockaddr *sa, socklen_t len,
 
 bool Ring::connect_with_timeout(int fd, const sockaddr *sa, socklen_t len,
                                 const __kernel_timespec *ts, OpTag connect_tag,
-                                OpTag timeout_tag) noexcept {
+                                OpTag timeout_tag,
+                                unsigned timeout_flags) noexcept {
   // The two SQEs must be adjacent in ONE submission: a link flag set on an SQE
   // that a forced submit already handed to the kernel is silently ignored, and
   // the connect would then run without its deadline. So make room for both
   // BEFORE taking either (submitting first if needed), then prepare the pair.
   if (io_uring_sq_space_left(&ring_) < 2) [[unlikely]] {
     ++sq_full_;
-    (void)io_uring_submit(&ring_);
+    submit_for_space();
     if (io_uring_sq_space_left(&ring_) < 2) {
       return false; // nothing was prepared: caller must not count anything
     }
@@ -259,6 +271,7 @@ bool Ring::connect_with_timeout(int fd, const sockaddr *sa, socklen_t len,
     // garbage, and report failure (the caller counts nothing, the stray NOP CQE
     // carries a zero tag and is ignored by the worker).
     if (c != nullptr) {
+      ++fallback_nops_;
       io_uring_prep_nop(c);
       io_uring_sqe_set_data64(c, 0);
     }
@@ -267,7 +280,8 @@ bool Ring::connect_with_timeout(int fd, const sockaddr *sa, socklen_t len,
   io_uring_prep_connect(c, fd, sa, len);
   io_uring_sqe_set_data64(c, connect_tag.raw);
   c->flags |= IOSQE_IO_LINK;
-  io_uring_prep_link_timeout(t, const_cast<__kernel_timespec *>(ts), 0);
+  io_uring_prep_link_timeout(t, const_cast<__kernel_timespec *>(ts),
+                             timeout_flags);
   io_uring_sqe_set_data64(t, timeout_tag.raw);
   return true;
 }
@@ -303,6 +317,9 @@ bool Ring::cancel_fd(int fd, OpTag tag) noexcept {
 }
 
 Result<unsigned> Ring::submit_and_wait(unsigned min_complete) noexcept {
+  if (submit_error_ != 0) [[unlikely]] {
+    return unexpected_error(Errc::Internal, submit_error_);
+  }
   const int rc = io_uring_submit_and_wait(&ring_, min_complete);
   if (rc < 0) {
     return unexpected_error(Errc::Internal, -rc);
@@ -310,7 +327,36 @@ Result<unsigned> Ring::submit_and_wait(unsigned min_complete) noexcept {
   return static_cast<unsigned>(rc);
 }
 
+Result<unsigned> Ring::submit_and_wait_bounded() noexcept {
+  if (submit_error_ != 0) [[unlikely]] {
+    return unexpected_error(Errc::Internal, submit_error_);
+  }
+  __kernel_timespec wait{.tv_sec = 0, .tv_nsec = 10'000'000};
+  io_uring_cqe *cqe = nullptr;
+  // EXT_ARG is required at setup. liburing therefore never queues its own
+  // timeout SQE, and the normal reap path still owns every returned CQE.
+  const int rc =
+      io_uring_submit_and_wait_timeout(&ring_, &cqe, 1, &wait, nullptr);
+  if (rc < 0 && rc != -ETIME) {
+    return unexpected_error(Errc::Internal, -rc);
+  }
+  return 0U;
+}
+
+bool Ring::queues_drained() const noexcept {
+  return fallback_nops_ == 0 && io_uring_sq_ready(&ring_) == 0 &&
+         io_uring_cq_ready(&ring_) == 0 && !cq_overflowed();
+}
+
+bool Ring::lost_entries() const noexcept {
+  return IO_URING_READ_ONCE(*ring_.sq.kdropped) != 0 ||
+         IO_URING_READ_ONCE(*ring_.cq.koverflow) != 0;
+}
+
 Result<unsigned> Ring::submit() noexcept {
+  if (submit_error_ != 0) [[unlikely]] {
+    return unexpected_error(Errc::Internal, submit_error_);
+  }
   const int rc = io_uring_submit(&ring_);
   if (rc < 0) {
     return unexpected_error(Errc::Internal, -rc);
@@ -319,6 +365,9 @@ Result<unsigned> Ring::submit() noexcept {
 }
 
 Result<unsigned> Ring::submit_nowait() noexcept {
+  if (submit_error_ != 0) [[unlikely]] {
+    return unexpected_error(Errc::Internal, submit_error_);
+  }
   const int rc = io_uring_submit_and_get_events(&ring_);
   if (rc < 0) {
     return unexpected_error(Errc::Internal, -rc);

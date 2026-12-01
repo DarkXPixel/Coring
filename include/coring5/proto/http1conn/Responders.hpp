@@ -65,16 +65,34 @@ public:
              bool tls);
   void pump(IoContext &, ConnCore &, Exchange &);
   void complete(IoContext &, ConnCore &, Exchange &, const Cqe &);
+  void on_connect_deadline(IoContext &, ConnCore &, Exchange *);
+  void cancel_expired_connect(IoContext &, ConnCore &);
+  void schedule_dial_retry(IoContext &, ConnCore &);
+  void complete_dial(IoContext &, ConnCore &, Exchange *, const Cqe &);
+  [[nodiscard]] bool dial_timed_out() const noexcept {
+    return dial_timeout_ != DialTimeout::None;
+  }
+  [[nodiscard]] bool take_dial_timeout() noexcept;
   void on_timeout(IoContext &ctx, ConnCore &core, Exchange &ex) {
     fail(ctx, core, ex, Errc::Timeout);
   }
   bool retiring() const noexcept {
-    return (finished_ && pending()) || (cursor_.head_done && !tunnel_ && sending_);
+    return (!dial_timed_out() && finished_ && pending()) ||
+           (cursor_.head_done && !tunnel_ && sending_);
   }
-  bool pending() const noexcept { return sending_ || receiving_ || dialing_; }
+  bool pending() const noexcept {
+    return sending_ || receiving_ || dial_pending();
+  }
 
 private:
+  enum class DialTimeout : uint8_t { None, New, Delivering };
+
+  bool dial_pending() const noexcept {
+    return dialer_.pending() || dial_cancel_pending_;
+  }
   void dial(IoContext &, ConnCore &, Exchange &, BackendRef first = {});
+  void finish_dial(IoContext &, ConnCore &, Exchange *, DialStatus);
+  void begin_dial_timeout(IoContext &, ConnCore &, Exchange *);
   void fail(IoContext &, ConnCore &, Exchange &, Errc);
   void upload(IoContext &, ConnCore &, Exchange &);
   void receive(IoContext &, ConnCore &, Exchange &);
@@ -106,7 +124,9 @@ private:
   bool waiting_continue_{}, reuse_allowed_{}, reusable_{};
   bool upgrade_{}, tunnel_{}, forward_trailers_{};
   bool request_chunked_{}, response_chunked_{}, length_known_{};
-  bool sending_{}, receiving_{}, dialing_{}, wrote_{}, head_sent_{},
+  bool sending_{}, receiving_{}, wrote_{}, head_sent_{},
       upload_done_{}, finished_{};
+  DialTimeout dial_timeout_{DialTimeout::None};
+  bool dial_cancel_pending_{}, fresh_peer_{};
 };
 } // namespace Coring5

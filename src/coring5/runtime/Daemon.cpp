@@ -1,4 +1,5 @@
 #include "coring5/runtime/Daemon.hpp"
+#include "coring5/io/FailStop.hpp"
 
 #ifdef CORING5_M5_ARENA_AUDIT
 #include "coring5/tls/OpenSsl.hpp"
@@ -14,6 +15,8 @@ std::expected<void, std::string> Daemon::start() {
   if (workers_.running()) {
     return std::unexpected("daemon already started");
   }
+  IoRecoveryDeadline startup;
+  startup.arm(kStartupTimeout);
   auto parsed = load_config_file(opts_.config_path);
   if (!parsed) {
     return std::unexpected(parsed.error());
@@ -60,30 +63,35 @@ std::expected<void, std::string> Daemon::start() {
     (void)stop();
     return std::unexpected(r.error());
   }
-  config_ = std::make_unique<ConfigManager>(workers_);
-  auto applied = config_->apply(std::move(*parsed));
-  if (!applied) {
-    (void)stop();
-    return std::unexpected(applied.error());
-  }
+  try {
+    config_ = std::make_unique<ConfigManager>(workers_);
+    auto applied = config_->apply(std::move(*parsed));
+    if (!applied) {
+      (void)stop();
+      return std::unexpected(applied.error());
+    }
 
 #ifdef CORING5_M5_ARENA_AUDIT
-  if (!config_->current()->certificate_sets.empty()) {
-    audit_openssl_providers("prepared");
-  }
+    if (!config_->current()->certificate_sets.empty()) {
+      audit_openssl_providers("prepared");
+    }
 #endif
-  control_ = std::make_unique<ControlServer>(
-      opts_.control_socket,
-      ControlHandlers{
-          .reload = [this] { return reload(); },
-          .stats = [this] { return stats(); },
-          .loop_histograms =
-              [this] { return render_loop_histograms(workers_.metrics()); },
-          .status = [this] { return status(); },
-          .shutdown = [this] { request_stop(); }});
-  if (auto err = control_->start(); !err.empty()) {
+    control_ = std::make_unique<ControlServer>(
+        opts_.control_socket,
+        ControlHandlers{
+            .reload = [this] { return reload(); },
+            .stats = [this] { return stats(); },
+            .loop_histograms =
+                [this] { return render_loop_histograms(workers_.metrics()); },
+            .status = [this] { return status(); },
+            .shutdown = [this] { request_stop(); }});
+    if (auto err = control_->start(); !err.empty()) {
+      (void)stop();
+      return std::unexpected(err);
+    }
+  } catch (...) {
     (void)stop();
-    return std::unexpected(err);
+    throw;
   }
   return {};
 }
@@ -137,6 +145,8 @@ std::string Daemon::status() const {
 }
 
 Result<> Daemon::stop() {
+  IoRecoveryDeadline deadline;
+  deadline.arm(drain_budget(drain_timeout_) + kIoRecoveryGrace + Millis{1000});
   if (control_) {
     control_->stop();
   }

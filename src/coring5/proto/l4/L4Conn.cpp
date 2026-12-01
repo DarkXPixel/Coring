@@ -24,8 +24,7 @@ Millis tick_ms(const IoContext &ctx) noexcept {
 } // namespace
 
 L4Conn::~L4Conn() {
-  // Runs only after inflight == 0 (or at worker teardown, when the pools
-  // outlive their connections): nothing can still read the queued chunks.
+  // The worker reaps only at inflight == 0. The chunk pool outlives this slot.
   backend_.reset();
   if (chunks_ != nullptr) {
     dir_[0].q.clear(*chunks_);
@@ -46,9 +45,6 @@ void L4Conn::start(IoContext &ctx) {
   }
   const DialStatus st =
       dialer_.start(ctx, core, *ctx.upstreams, ctx.accepted.upstream);
-  // Backstop only: the LINK_TIMEOUT of each attempt is the real deadline.
-  core.arm_timer(ctx, DeadlineKind::UpstreamConnect,
-                 dialer_.budget() + tick_ms(ctx) * 2);
   on_dial(ctx, st);
 }
 
@@ -316,7 +312,7 @@ void L4Conn::on_cqe(IoContext &ctx, const Cqe &cqe, IoBufferRing::Lease &lease) 
 void L4Conn::on_timer(IoContext &ctx, DeadlineKind kind) {
   if (phase_ == Phase::Connecting) {
     if (kind == DeadlineKind::UpstreamConnect) {
-      core.close(ctx, Errc::Timeout); // LINK_TIMEOUT should have fired first
+      dialer_.on_deadline(ctx, core);
     }
     return;
   }

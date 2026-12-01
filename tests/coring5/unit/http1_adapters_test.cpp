@@ -541,3 +541,377 @@ TEST_F(AdapterIo, MissingFileCanBeFollowedByAnotherRequest) {
   EXPECT_FALSE(pending(OpKind::Read));
 }
 } // namespace
+
+namespace {
+
+class DialDeadline : public AdapterIo {
+protected:
+  void advance_to(TimePoint time) {
+    harness->ctx().now = time;
+    harness->ctx().timers.advance(time, [this](TimerNode &timer) {
+      if (!harness->c().core.closing()) {
+        harness->c().on_timer(harness->ctx(), timer.kind);
+      }
+    });
+    harness->drain_exchanges();
+  }
+
+  static TimePoint queued_deadline(Op timeout) {
+    const auto *ts = static_cast<const __kernel_timespec *>(timeout.buf);
+    return TimePoint{std::chrono::seconds{ts->tv_sec} + Nanos{ts->tv_nsec}};
+  }
+
+  void expect_one_timeout() {
+    EXPECT_FALSE(pending(OpKind::Send, kAuxPeer));
+    auto wire = sent();
+    EXPECT_TRUE(wire.starts_with("HTTP/1.1 504")) << wire;
+    EXPECT_EQ(wire.find("HTTP/1.1", 1), std::string::npos);
+    EXPECT_EQ(get(harness->metrics().upstream_connect_fail), 1U);
+  }
+};
+
+class FractionalDialRetry : public DialDeadline,
+                            public ::testing::WithParamInterface<int> {};
+
+TEST_P(FractionalDialRetry, OriginalDeadlineWinsWithoutWheelDispatch) {
+  using namespace std::chrono_literals;
+  const auto original = harness->ctx().now;
+  const auto deadline = original + harness->ctx().limits->connect_timeout;
+  request(req("GET", "/proxy"));
+  connected();
+  harness->ctx().now = original + 500us;
+  done(operation(OpKind::Send, kAuxPeer), -EPIPE);
+  EXPECT_EQ(get(harness->metrics().upstream_retries), 1U);
+  ASSERT_EQ(queued_deadline(operation(OpKind::LinkTimeout)), deadline);
+  harness->ctx().now = deadline + Nanos{GetParam()};
+  connected();
+  if (GetParam() < 0) {
+    EXPECT_TRUE(pending(OpKind::Send, kAuxPeer));
+    EXPECT_EQ(get(harness->metrics().upstream_connect_ok), 2U);
+  } else {
+    expect_one_timeout();
+    EXPECT_EQ(get(harness->metrics().upstream_connect_ok), 1U);
+  }
+  EXPECT_EQ(get(harness->metrics().upstream_retries), 1U);
+  advance_to(deadline + 2ms);
+  EXPECT_TRUE(sent().empty());
+}
+
+INSTANTIATE_TEST_SUITE_P(ConnectBoundary, FractionalDialRetry,
+                         ::testing::Values(-1, 0, 1));
+
+TEST_F(DialDeadline, InternalRetriesSliceTheSameAbsoluteBudget) {
+  using namespace std::chrono_literals;
+  auto &ctx = harness->ctx();
+  const auto original = ctx.now;
+  const auto deadline = original + 3ms;
+  auto &spec = config.upstreams.front();
+  spec.backends.push_back(*Endpoint::parse("127.0.0.1:8001"));
+  spec.backends.push_back(*Endpoint::parse("127.0.0.1:8002"));
+  upstreams.apply_config(config);
+  ConnCore peer(FdOwner{});
+  peer.bind({PoolId::L4, Handle{2, 1}});
+  UpstreamDialer dialer;
+  ASSERT_EQ(dialer.start(ctx, peer, upstreams, spec.id, 3, deadline),
+            DialStatus::Pending);
+  const auto complete = [&](int res, OpKind kind) {
+    const Cqe cqe{peer.tag(kind), res, 0U};
+    EXPECT_TRUE(peer.begin_cqe(cqe));
+    const auto result = dialer.on_cqe(ctx, peer, cqe);
+    peer.end_cqe(ctx);
+    return result;
+  };
+  for (auto observed : {500us, 1300us}) {
+    EXPECT_LT(queued_deadline(Op{harness->ring().pending.back()}), deadline);
+    ctx.now = original + observed;
+    EXPECT_EQ(complete(-ECONNREFUSED, OpKind::Connect), DialStatus::Pending);
+    EXPECT_EQ(complete(-ECANCELED, OpKind::LinkTimeout), DialStatus::Pending);
+  }
+  EXPECT_EQ(queued_deadline(Op{harness->ring().pending.back()}), deadline);
+  ctx.now = deadline;
+  EXPECT_EQ(complete(0, OpKind::Connect), DialStatus::Failed);
+  EXPECT_TRUE(dialer.pending());
+  EXPECT_EQ(complete(-ECANCELED, OpKind::LinkTimeout), DialStatus::Failed);
+  EXPECT_EQ(peer.inflight(), 0U);
+  EXPECT_EQ(get(harness->metrics().upstream_connect_ok), 0U);
+  EXPECT_EQ(get(harness->metrics().upstream_retries), 2U);
+}
+
+enum class FirstEvent { Wheel, Connect, Link, CqeBatch };
+enum class CancelOrder { BeforeTarget, AfterTarget, Failure };
+enum class Outcome { Timeout, Connected, BrokenLink, Unavailable };
+
+struct DialOrder {
+  const char *name;
+  FirstEvent first;
+  Nanos observed;
+  int connect;
+  int link;
+  Outcome outcome = Outcome::Timeout;
+  CancelOrder cancel = CancelOrder::BeforeTarget;
+  bool full_sq = false;
+};
+
+class ConnectTimeoutOrder : public DialDeadline,
+                            public ::testing::WithParamInterface<DialOrder> {};
+
+TEST_P(ConnectTimeoutOrder, DeadlineOutcomeAndOwnership) {
+  using namespace std::chrono_literals;
+  const auto order = GetParam();
+  auto &ctx = harness->ctx();
+  const auto deadline = ctx.now + ctx.limits->connect_timeout;
+  request(req(order.outcome == Outcome::Unavailable ? "POST" : "GET",
+              "/proxy"));
+  const auto connect = operation(OpKind::Connect);
+  const auto timeout = operation(OpKind::LinkTimeout);
+  const auto *address = static_cast<const sockaddr *>(connect.buf);
+  auto &ring = harness->ring();
+  bool connect_pending = true;
+  bool link_pending = true;
+  const auto connect_done = [&] {
+    harness->deliver_op(connect, order.connect);
+    connect_pending = false;
+  };
+  const auto link_done = [&] {
+    harness->deliver_op(timeout, order.link);
+    link_pending = false;
+  };
+
+  // An early/obsolete notification cannot establish a timeout.
+  harness->c().on_timer(ctx, DeadlineKind::UpstreamConnect);
+  EXPECT_EQ(get(harness->metrics().upstream_connect_fail), 0U);
+  if (order.full_sq) {
+    ring.sq_capacity = 0;
+  }
+  ctx.now = deadline + order.observed;
+  switch (order.first) {
+  case FirstEvent::Wheel:
+    advance_to(ctx.now);
+    break;
+  case FirstEvent::Connect:
+    connect_done();
+    break;
+  case FirstEvent::Link:
+    link_done();
+    break;
+  case FirstEvent::CqeBatch:
+    // Worker reaps the entire batch before advancing timers and ready exchanges.
+    connect_done();
+    link_done();
+    break;
+  }
+  harness->drain_exchanges();
+
+  if (order.outcome == Outcome::BrokenLink) {
+    EXPECT_TRUE(harness->closing());
+    EXPECT_TRUE(sent().empty());
+    EXPECT_TRUE(connect_pending);
+    EXPECT_NE(::fcntl(connect.fd, F_GETFD), -1);
+    connect_done();
+    EXPECT_EQ(get(harness->metrics().upstream_connect_fail), 1U);
+    EXPECT_EQ(get(harness->metrics().upstream_connect_ok), 0U);
+    EXPECT_EQ(get(harness->metrics().closes[static_cast<size_t>(Errc::Internal)]),
+              1U);
+    return;
+  }
+  if (order.outcome == Outcome::Connected) {
+    EXPECT_FALSE(harness->closing());
+    EXPECT_TRUE(pending(OpKind::Send, kAuxPeer));
+    EXPECT_EQ(get(harness->metrics().upstream_connect_ok), 1U);
+    EXPECT_EQ(get(harness->metrics().upstream_connect_fail), 0U);
+    return;
+  }
+  if (order.outcome == Outcome::Unavailable) {
+    EXPECT_TRUE(sent().starts_with("HTTP/1.1 503"));
+    EXPECT_FALSE(pending(OpKind::Send, kAuxPeer));
+    EXPECT_EQ(get(harness->metrics().upstream_connect_ok), 0U);
+    EXPECT_EQ(get(harness->metrics().upstream_connect_fail), 1U);
+    return;
+  }
+
+  EXPECT_FALSE(pending(OpKind::Send, kAuxPeer));
+  EXPECT_EQ(get(harness->metrics().upstream_connect_fail), 1U);
+  if (connect_pending || link_pending) {
+    EXPECT_NE(::fcntl(connect.fd, F_GETFD), -1);
+    EXPECT_EQ(address->sa_family, AF_INET);
+  }
+
+  if (order.full_sq) {
+    EXPECT_FALSE(harness->closing());
+    EXPECT_FALSE(pending(OpKind::Send));
+    EXPECT_FALSE(pending(OpKind::Cancel, kAuxDialCancel));
+    const auto write = harness->session().deadline();
+    EXPECT_EQ(write.kind, Http1::SessionDeadline::WriteStall);
+    advance_to(deadline + 4ms); // another SQ miss
+    EXPECT_FALSE(pending(OpKind::Send));
+    EXPECT_EQ(harness->session().deadline().epoch, write.epoch);
+    ring.sq_capacity = static_cast<uint32_t>(ring.pending.size() + 1);
+    advance_to(deadline + 6ms); // only one SQE available: response wins
+    ASSERT_TRUE(pending(OpKind::Send));
+    EXPECT_FALSE(pending(OpKind::Cancel, kAuxDialCancel));
+    ring.sq_capacity = ~0U;
+    advance_to(deadline + 8ms);
+  }
+  ASSERT_TRUE(pending(OpKind::Send));
+  ASSERT_EQ(pending(OpKind::Cancel, kAuxDialCancel), connect_pending);
+
+  if (connect_pending && order.cancel != CancelOrder::AfterTarget) {
+    const auto cancel = operation(OpKind::Cancel, kAuxDialCancel);
+    done(cancel, order.cancel == CancelOrder::Failure ? -ENOENT : 0);
+    EXPECT_NE(::fcntl(connect.fd, F_GETFD), -1);
+    if (order.cancel == CancelOrder::Failure) {
+      EXPECT_FALSE(pending(OpKind::Cancel, kAuxDialCancel));
+      advance_to(deadline + 12ms);
+      ASSERT_TRUE(pending(OpKind::Cancel, kAuxDialCancel));
+      done(operation(OpKind::Cancel, kAuxDialCancel), 0);
+    }
+  }
+  if (connect_pending) {
+    connect_done();
+  }
+  if (link_pending) {
+    link_done();
+  }
+  if (pending(OpKind::Cancel, kAuxDialCancel)) {
+    EXPECT_NE(::fcntl(connect.fd, F_GETFD), -1);
+    done(operation(OpKind::Cancel, kAuxDialCancel), 0);
+  }
+  EXPECT_EQ(::fcntl(connect.fd, F_GETFD), -1);
+  EXPECT_EQ(get(harness->metrics().upstream_connect_ok), 0U);
+  EXPECT_EQ(get(harness->metrics().upstream_retries), 0U);
+  advance_to(deadline + 16ms); // any obsolete dial retry must be harmless
+  expect_one_timeout();
+  EXPECT_TRUE(sent().empty());
+  harness->flush_pending();
+  EXPECT_TRUE(harness->closed());
+}
+
+using enum FirstEvent;
+using enum CancelOrder;
+using namespace std::chrono_literals;
+INSTANTIATE_TEST_SUITE_P(
+    CqeOrders, ConnectTimeoutOrder,
+    ::testing::Values(
+        DialOrder{"WheelThenOrphan", Wheel, 2ms, 0, -EINVAL},
+        DialOrder{"OrphanAtDeadlineThenWheel", Link, 0ns, 0, -EINVAL},
+        DialOrder{"ConnectAtDeadlineThenWheel", Connect, 0ns, 0, -ECANCELED},
+        DialOrder{"CancelFailureThenTarget", Wheel, 2ms, 0, -ECANCELED,
+                  Outcome::Timeout, Failure},
+        DialOrder{"TargetsThenCancel", Wheel, 2ms, 0, -ECANCELED,
+                  Outcome::Timeout, AfterTarget},
+        DialOrder{"WheelThenExpiredBatchWithFullSq", Wheel, 2ms, -ECANCELED,
+                  -ETIME, Outcome::Timeout, BeforeTarget, true},
+        DialOrder{"ExpiredBatchWithFullSq", CqeBatch, 2ms, -ECANCELED, -ETIME,
+                  Outcome::Timeout, BeforeTarget, true},
+        DialOrder{"ExpiredOrphanWithFullSq", Link, 2ms, 0, -EINVAL,
+                  Outcome::Timeout, BeforeTarget, true},
+        DialOrder{"KernelExpiryWithClockSampleBeforeDeadline", Link, -1ns,
+                  -ECANCELED, -ETIME},
+        DialOrder{"BothCanceledBeforeDeadline", CqeBatch, -1ns, -ECANCELED,
+                  -ECANCELED, Outcome::Unavailable},
+        DialOrder{"BrokenLinkBeforeDeadline", Link, -1ns, 0, -EINVAL,
+                  Outcome::BrokenLink},
+        DialOrder{"SuccessBeforeDeadline", CqeBatch, -1ns, 0, -ECANCELED,
+                  Outcome::Connected}),
+    [](const auto &info) { return info.param.name; });
+
+TEST_F(DialDeadline, ResponseCanFinishBeforeAnyUpstreamTerminalCqe) {
+  using namespace std::chrono_literals;
+  constexpr std::string_view pipelined =
+      "GET /proxy HTTP/1.1\r\nHost:a\r\n\r\n"
+      "GET /proxy HTTP/1.1\r\nHost:a\r\n\r\n";
+  request(pipelined);
+  EXPECT_GT(harness->session().staged(), 0U);
+  const auto connect = operation(OpKind::Connect);
+  const auto timeout = operation(OpKind::LinkTimeout);
+  const auto deadline =
+      harness->ctx().now + harness->ctx().limits->connect_timeout;
+  advance_to(deadline + 2ms);
+  ASSERT_TRUE(pending(OpKind::Cancel, kAuxDialCancel));
+  const auto cancel = operation(OpKind::Cancel, kAuxDialCancel);
+  expect_one_timeout();
+  EXPECT_TRUE(harness->closing());
+  EXPECT_NE(::fcntl(connect.fd, F_GETFD), -1);
+  done(cancel, 0);
+  done(connect, 0);
+  EXPECT_NE(::fcntl(connect.fd, F_GETFD), -1);
+  done(timeout, -ECANCELED);
+  harness->flush_pending();
+  EXPECT_EQ(::fcntl(connect.fd, F_GETFD), -1);
+  EXPECT_EQ(get(harness->metrics().upstream_connect_ok), 0U);
+  EXPECT_EQ(get(harness->metrics().upstream_connect_fail), 1U);
+  EXPECT_TRUE(sent().empty());
+}
+
+TEST_F(DialDeadline, DisconnectDuringDeferredTimeoutResponseKeepsPeerPinned) {
+  using namespace std::chrono_literals;
+  request(req("GET", "/proxy"));
+  const auto connect = operation(OpKind::Connect);
+  const auto timeout = operation(OpKind::LinkTimeout);
+  auto &ring = harness->ring();
+  ring.sq_capacity = static_cast<uint32_t>(ring.pending.size());
+  const auto deadline =
+      harness->ctx().now + harness->ctx().limits->connect_timeout;
+  advance_to(deadline + 2ms);
+  EXPECT_FALSE(pending(OpKind::Send));
+  ring.sq_capacity = ~0U;
+  done(operation(OpKind::Disconnect), POLLERR);
+  EXPECT_TRUE(harness->closing());
+  advance_to(deadline + 4ms);
+  EXPECT_FALSE(pending(OpKind::Send));
+  for (auto op : harness->outstanding_) {
+    if (op.kind == OpKind::Cancel) {
+      done(op, -ENOENT);
+      break;
+    }
+  }
+  EXPECT_NE(::fcntl(connect.fd, F_GETFD), -1);
+  done(connect, 0);
+  EXPECT_NE(::fcntl(connect.fd, F_GETFD), -1);
+  done(timeout, -ECANCELED);
+  harness->flush_pending();
+  EXPECT_EQ(::fcntl(connect.fd, F_GETFD), -1);
+  EXPECT_EQ(get(harness->metrics().upstream_connect_ok), 0U);
+  EXPECT_EQ(get(harness->metrics().upstream_connect_fail), 1U);
+  EXPECT_TRUE(sent().empty());
+}
+
+TEST_F(DialDeadline, InitialSqRejectionDoesNotBecomeAConnectTimeout) {
+  auto &ring = harness->ring();
+  // The disconnect poll fits. The connect pair must be queued atomically.
+  ring.sq_capacity = static_cast<uint32_t>(ring.pending.size() + 1);
+  request(req("GET", "/proxy"));
+  EXPECT_TRUE(harness->closing());
+  EXPECT_FALSE(pending(OpKind::Connect));
+  EXPECT_FALSE(pending(OpKind::LinkTimeout));
+  EXPECT_EQ(get(harness->metrics().closes[static_cast<size_t>(Errc::Overloaded)]),
+            1U);
+  EXPECT_EQ(get(harness->metrics().upstream_connect_fail), 0U);
+  EXPECT_TRUE(sent().empty());
+  ring.sq_capacity = ~0U;
+}
+
+TEST_F(DialDeadline, ResponseRetryStopsAtWriteDeadline) {
+  using namespace std::chrono_literals;
+  auto &ctx = harness->ctx();
+  const auto expiry = ctx.now + ctx.limits->connect_timeout + 2ms;
+  request(req("GET", "/proxy"));
+  const auto connect = operation(OpKind::Connect);
+  const auto timeout = operation(OpKind::LinkTimeout);
+  harness->ring().sq_capacity = 0;
+  advance_to(expiry);
+  EXPECT_FALSE(harness->closing());
+  advance_to(expiry + ctx.limits->idle_timeout + 2ms);
+  EXPECT_TRUE(harness->closing());
+  EXPECT_TRUE(sent().empty());
+  EXPECT_NE(::fcntl(connect.fd, F_GETFD), -1);
+  done(connect, 0);
+  EXPECT_NE(::fcntl(connect.fd, F_GETFD), -1);
+  done(timeout, -ECANCELED);
+  harness->flush_pending();
+  EXPECT_TRUE(harness->closed());
+  EXPECT_EQ(get(harness->metrics().upstream_connect_fail), 1U);
+  harness->ring().sq_capacity = ~0U;
+}
+
+} // namespace

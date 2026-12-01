@@ -184,11 +184,14 @@ struct ConnHarness {
       return;
     }
     const int32_t n = res >= 0 ? res : static_cast<int32_t>(data.size());
-    auto lease = buffers_.fill(
-        0, std::span<const std::byte>(
-               reinterpret_cast<const std::byte *>(data.data()), data.size()));
+    const auto bytes = std::as_bytes(std::span(data));
+    if (!buffers_.select(0, bytes)) {
+      ADD_FAILURE() << "provided BID 0 unavailable";
+      return;
+    }
     deliver(Cqe{conn_->core.tag(OpKind::Recv), n, IORING_CQE_F_BUFFER},
-            std::move(lease));
+            buffers_.take(0, static_cast<uint32_t>(bytes.size())));
+    buffers_.publish();
   }
 
   void deliver_recv_eof() {

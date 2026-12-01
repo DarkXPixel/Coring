@@ -21,7 +21,8 @@ bool ConnCore::begin_cqe(const Cqe &cqe) noexcept {
     ::close(cqe.res);
   }
   // In Closing state the lease (if any) is simply recycled by its destructor.
-  return cqe.tag.kind() != OpKind::Cancel && !closing();
+  return !closing() &&
+         (cqe.tag.kind() != OpKind::Cancel || cqe.tag.aux() == kAuxDialCancel);
 }
 
 void ConnCore::end_cqe(IoContext &ctx) {
@@ -52,23 +53,49 @@ void ConnCore::close(IoContext &ctx, Errc why) {
   }
   // Each cancel has its own CQE and is counted like any other submission (I2).
   if (lookup_ != OpKind::Nop) {
-    (void)counted(ctx.ring.cancel_tag(tag(lookup_), tag(OpKind::Cancel)));
+    retry_lookup_ = !counted(ctx.ring.cancel_tag(
+        tag(lookup_), tag(OpKind::Cancel, kAuxLookupCancel)));
   }
-  cancel_side(ctx, fd_.get(), kAuxConnection);
-  if (peer_.valid()) {
-    cancel_side(ctx, peer_.get(), kAuxPeer);
+  retry_primary_ = !cancel_side(ctx, fd_.get(), kAuxConnection);
+  retry_peer_ = peer_.valid() && !cancel_side(ctx, peer_.get(), kAuxPeer);
+  if (ctx.cancel_retries && (retry_primary_ || retry_peer_ || retry_lookup_)) {
+    cancel_retry_.ref = self_;
+    ctx.cancel_retries->push(cancel_retry_);
   }
 }
 
-void ConnCore::cancel_side(IoContext &ctx, int fd, uint8_t aux) {
-  if (!counted(ctx.ring.cancel_fd(fd, tag(OpKind::Cancel, aux)))) {
-    // SQ exhausted: shutdown() makes pending recv/send/connect complete anyway.
-    ::shutdown(fd, SHUT_RDWR);
+bool ConnCore::cancel_side(IoContext &ctx, int fd, uint8_t aux) {
+  if (counted(ctx.ring.cancel_fd(fd, tag(OpKind::Cancel, aux)))) {
+    return true;
   }
+  // A socket shutdown can provoke progress. The CQEs still own the pins.
+  (void)::shutdown(fd, SHUT_RDWR);
+  return false;
+}
+
+bool ConnCore::retry_cancels(IoContext &ctx) {
+  if (inflight_ == 0) {
+    return true;
+  }
+  if (retry_lookup_) {
+    retry_lookup_ = lookup_ != OpKind::Nop &&
+                    !counted(ctx.ring.cancel_tag(
+                        tag(lookup_), tag(OpKind::Cancel, kAuxLookupCancel)));
+  }
+  if (retry_primary_) {
+    retry_primary_ =
+        !counted(ctx.ring.cancel_fd(fd_.get(), tag(OpKind::Cancel)));
+  }
+  if (retry_peer_) {
+    retry_peer_ = !counted(
+        ctx.ring.cancel_fd(peer_.get(), tag(OpKind::Cancel, kAuxPeer)));
+  }
+  return !retry_lookup_ && !retry_primary_ && !retry_peer_;
 }
 
 void ConnCore::finish(IoContext &ctx) {
   // I3: only now, when no CQE can reference this slot anymore.
+  cancel_retry_.unlink();
   peer_.reset();
   fd_.reset();
   state_ = State::Closed;

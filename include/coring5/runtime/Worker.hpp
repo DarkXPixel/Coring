@@ -6,16 +6,16 @@
 // Connections live in per-type pools (runtime/ConnPools.hpp, sizes from the
 // loaded configuration); there is no polymorphic Connection base class.
 //
-// Member declaration order is the destruction order contract:
-//   ring_ -> buffers_ -> timers_ -> connections_ ...
-// destroyed in REVERSE, so connections (whose TimerNodes unlink from the wheel
-// and whose FdOwners close fds) die before the wheel, buffers and ring.
+// The destructor releases resources in dependency order after the run loop
+// proves quiescence. Declaration order also keeps connection dependencies
+// alive during member construction and destruction.
 
 #include "coring5/base/Types.hpp"
 #include "coring5/config/Snapshot.hpp"
+#include "coring5/http/ExchangePool.hpp"
+#include "coring5/io/FailStop.hpp"
 #include "coring5/io/IoContext.hpp"
 #include "coring5/io/RingSeam.hpp"
-#include "coring5/http/ExchangePool.hpp"
 #include "coring5/io/TimerWheel.hpp"
 #include "coring5/mem/ChunkPool.hpp"
 #include "coring5/mem/HandlePool.hpp"
@@ -55,6 +55,7 @@ public:
   [[nodiscard]] std::expected<void, std::string> init();
   // Runs until a Shutdown message has been fully processed.
   void run();
+  void abort_start(); // issuing thread, after a rejected startup barrier
 
 private:
   friend class WorkerRingTest;
@@ -69,7 +70,9 @@ private:
     std::shared_ptr<const OpenSslCertificateSet> certificates;
     uint8_t pending_ops{0}; // accept (until a CQE without F_MORE) + cancel
     bool accept_armed{false};
+    bool cancel_pending{false};
     bool removing{false};
+    CancelQueue<Handle>::Node cancel_retry;
     bool rearm{false}; // accept ended with an error: re-arm on the next tick
   };
 
@@ -79,7 +82,9 @@ private:
   void on_accept(const Cqe &cqe);
   void on_listener_cancel(const Cqe &cqe);
   void on_mailbox(const Cqe &cqe);
-  void on_tick();
+  void on_tick(const Cqe &cqe);
+  void process_inbox();
+  void process_tick();
 
   // ---- control messages ----
   void prepare_tls(const PrepareTls &msg);
@@ -90,13 +95,18 @@ private:
   void arm_accept(Handle h, ListenerSlot &slot);
   void remove_listener(Handle h, ListenerSlot &slot);
   void maybe_free_listener(Handle h, ListenerSlot &slot);
+  void stop_infrastructure();
+  unsigned retry_cancels();
   void arm_tick();
   void arm_mailbox();
   void drain_exchanges();
+  void reap_listeners();
   void reap_closed();
   void retire_tls_if_idle();
   void publish_pool_gauges();
   void check_shutdown_progress();
+  [[noreturn]] void fail_stop(const char *predicate,
+                              Error error) const noexcept;
   [[nodiscard]] Handle find_listener(ListenerId id);
 
   WorkerInit init_;
@@ -117,6 +127,8 @@ private:
   std::unique_ptr<UpstreamPool> upstreams_;
   IdleUpstreams idle_upstreams_;
   std::unique_ptr<ExchangePool> exchanges_;
+  CancelQueue<Handle> listener_cancels_;
+  CancelQueue<ConnRef> connection_cancels_;
   std::unique_ptr<HandlePool<ListenerSlot>> listeners_;
   OpenSslTicketState tickets_;
   std::unique_ptr<TlsTransportPool> tls_;
@@ -124,10 +136,20 @@ private:
 
   __kernel_timespec tick_ts_{};
   std::vector<Message> inbox_;
+  std::vector<Handle> closed_listeners_;
+  IoRecoveryDeadline recovery_deadline_;
   Phase phase_{Phase::Running};
+  bool inbox_ready_{false};
+  bool tick_ready_{false};
   bool done_{false};
   bool tick_armed_{false}; // re-armed from the loop if the SQ was full
   bool mailbox_armed_{false};
+  bool mailbox_cancel_{false};
+  bool tick_cancel_{false};
+  bool mailbox_cancel_issued_{false};
+  bool tick_cancel_issued_{false};
+  bool ownership_error_{false};
+  Error unregister_error_{Errc::Ok, 0};
   TimePoint drain_deadline_{};
   bool initialized_{false};
   std::weak_ptr<ReloadAck> tls_reservation_;

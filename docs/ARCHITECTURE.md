@@ -127,10 +127,10 @@ run():   loop:
            ctx.now = now()
            reap CQEs → dispatch (by OpTag kind)
            timers.advance(now) → Connection::handle_timer
-           retry tick/mailbox arming if the SQ had been full
-           reap_closed()          // destroy Closed connections at a safe point
+           retry deferred cancels
+           reap_closed()          // destroy Closed connection and listener slots
            buffers.publish()      // one tail store per iteration
-           shutdown progress check
+           check shutdown progress, rearm infrastructure outside Stopping
            metrics: loop_iterations, buffers_free, sq_full, cq_overflow, loop_ns
 ```
 
@@ -139,6 +139,12 @@ Dispatch is one switch on `OpTag::kind()`; connection CQEs then switch on
 `HandlePool::get(handle)` and calls `T::on_cqe` directly (no virtual calls).
 A failed lookup increments `stale_events`, which must stay at 0 (see
 INVARIANTS.md).
+
+### Worker shutdown
+
+A shutdown message moves the worker from Running to Draining and stops listener admission. At the drain deadline the remaining connections move to Closing. A worker that finishes its connection drain early also enters Stopping. Stopping cancels mailbox poll and tick, keeps processing CQEs and ready cleanup, and waits in bounded enter calls independent of tick. Queue saturation defers cancellation while owners stay live. Both startup rollback and ordinary shutdown use the issuing thread to drain armed requests.
+
+After terminal completion, the worker reaps closed slots and returns attached storage and leases. It verifies empty ring queues and buffer reconciliation, unregisters the provided buffer group and then returns. Ring teardown precedes release of the provided backing slab. TLS sessions return their transport slots before the arena is retired. Reaching the recovery deadline with unresolved owners triggers process fail-stop. Linux process exit reclaims those owners without ordinary C++ teardown. [I/O ownership and quiescence](INVARIANTS.md#io-ownership-and-quiescence)
 
 ### Bounded cooperative scheduling
 
@@ -257,8 +263,8 @@ M5.08 separates admission for TCP connections, TLS handshakes, established TLS s
 - Cold paths (config, startup) return human-readable `std::string` errors.
 - Classes: programmer error → `assert`; per-connection error → close with a
   labelled reason (`closes{reason=...}` metric); per-worker exhaustion → shed
-  load; unrecoverable ring failure → `std::terminate()` so the supervisor
-  restarts the process (the only remaining `terminate` in `Worker::run`).
+  load. An unrecoverable ring failure takes process fail-stop so the supervisor
+  can restart the process.
 
 ## 7. HTTP/1.1 data path (M4)
 

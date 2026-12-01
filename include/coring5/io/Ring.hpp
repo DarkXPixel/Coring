@@ -84,8 +84,8 @@ public:
   [[nodiscard]] bool connect_with_timeout(int fd, const sockaddr *sa,
                                           socklen_t len,
                                           const __kernel_timespec *ts,
-                                          OpTag connect_tag,
-                                          OpTag timeout_tag) noexcept;
+                                          OpTag connect_tag, OpTag timeout_tag,
+                                          unsigned timeout_flags = 0) noexcept;
   // IORING_OP_SHUTDOWN: half-close (`how` = SHUT_WR etc.). Has its own CQE.
   [[nodiscard]] bool shutdown(int fd, int how, OpTag tag) noexcept;
   [[nodiscard]] bool timeout(const __kernel_timespec *ts, OpTag tag) noexcept;
@@ -96,6 +96,13 @@ public:
   [[nodiscard]] Result<unsigned>
   submit_and_wait(unsigned min_complete) noexcept;
   [[nodiscard]] Result<unsigned> submit() noexcept;
+  [[nodiscard]] Result<unsigned> submit_and_wait_bounded() noexcept;
+  // Transport queues only. Outstanding requests can still own storage.
+  [[nodiscard]] bool has_sq_space() const noexcept {
+    return io_uring_sq_space_left(&ring_) != 0;
+  }
+  [[nodiscard]] bool queues_drained() const noexcept;
+  [[nodiscard]] bool lost_entries() const noexcept;
   // Submits pending SQEs WITHOUT waiting and (DEFER_TASKRUN) runs deferred task
   // work so already-completed CQEs are visible to the reap that follows. Used
   // instead of submit_and_wait when the worker has ready work. Errors are the
@@ -114,6 +121,9 @@ public:
     unsigned n = 0;
     io_uring_for_each_cqe(&ring_, head, cqe) {
       ++n;
+      if (cqe->user_data == 0 && fallback_nops_ != 0) [[unlikely]] {
+        --fallback_nops_;
+      }
       f(Cqe{OpTag{cqe->user_data}, cqe->res, cqe->flags});
     }
     io_uring_cq_advance(&ring_, n);
@@ -126,10 +136,13 @@ public:
 private:
   Ring() = default;
   io_uring_sqe *sqe() noexcept;
+  void submit_for_space() noexcept;
 
   io_uring ring_{};
   RingCaps caps_{};
   uint64_t sq_full_{0};
+  unsigned fallback_nops_{0};
+  int submit_error_{0};
   bool initialized_{false};
 };
 

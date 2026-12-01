@@ -88,6 +88,7 @@ coring5_enable_warnings(coring5_unit_worker_fake)
 # ---- integration tests (real io_uring + sockets) -----------------------------
 coring5_add_test(coring5_it_echo NEEDS_RING
   SOURCES integration/echo_test.cpp LIBS coring5_runtime)
+add_dependencies(coring5_it_echo coringd)
 coring5_add_test(coring5_it_reload NEEDS_RING
   SOURCES integration/reload_test.cpp LIBS coring5_runtime OpenSSL::SSL)
 coring5_add_test(coring5_it_http1_handlers NEEDS_RING

@@ -6,12 +6,14 @@
 #include <openssl/ssl.h>
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <csignal>
 #include <cstdio>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdexcept>
+#include <sys/wait.h>
 #include <thread>
 
 namespace Coring5 {
@@ -32,6 +34,7 @@ protected:
     runtime.http1_stage_effective =
         Limits{}.max_head_bytes + runtime.buffer_size;
     runtime.pool_capacity[pool_index(PoolId::Http1)] = 2;
+    runtime.pool_capacity[pool_index(PoolId::L4)] = 1;
     worker = std::make_unique<Worker>(WorkerInit{.id = {},
                                                  .runtime = runtime,
                                                  .mailbox = &mailbox,
@@ -39,17 +42,23 @@ protected:
     auto initialized = worker->init();
     ASSERT_TRUE(initialized) << initialized.error();
     ring = worker->ring_.get();
+    ring->track_operations = true;
     ring->after_batch = [this] {
-      if (get(metrics.loop_iterations) >= 12) {
-        throw std::logic_error(
-            "worker did not drain within the scripted iterations");
-      }
       for (const auto ref : worker->ctx_->closed) {
         worker->connections_->visit(ref.pool, [&](auto &pool) {
           const auto *conn = pool.get(ref.handle);
           ASSERT_NE(conn, nullptr);
           EXPECT_EQ(conn->core.state(), ConnCore::State::Closed);
           EXPECT_EQ(conn->core.inflight(), 0U);
+          EXPECT_TRUE(
+              std::ranges::none_of(ring->outstanding, [ref](const auto &op) {
+                const auto owner = op.tag.handle();
+                return owner.index == ref.handle.index &&
+                       owner.gen == ref.handle.gen &&
+                       op.tag.pool() == ref.pool && op.kind != OpKind::Accept &&
+                       !(op.kind == OpKind::Cancel &&
+                         op.tag.aux() == kAuxWorker);
+              }));
         });
         ++closed_count;
       }
@@ -88,7 +97,7 @@ protected:
     constexpr std::string_view request =
         "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n";
     ASSERT_NE(worker->buffers_.get(), nullptr);
-    (void)worker->buffers_->fill(0, std::as_bytes(std::span(request)));
+    ASSERT_TRUE(worker->buffers_->select(0, std::as_bytes(std::span(request))));
     ring->complete(recv.tag, static_cast<int32_t>(request.size()),
                    IORING_CQE_F_BUFFER);
     step();
@@ -99,7 +108,35 @@ protected:
     ASSERT_GT(worker->stage_.in_use(), 0U);
   }
 
-  void TearDown() override {
+  void TearDown() override { cleanup_worker(); }
+
+  void cleanup_worker() {
+    if (ring) {
+      // Detach any observers left by a test that exited before explicit reset.
+      ring->before_destroy = {};
+      buffers().before_unregister = {};
+      buffers().before_destroy = {};
+    }
+    if (ring && !worker->done_) {
+      ring->sq_capacity = ~0U;
+      ring->cq_capacity = std::numeric_limits<std::size_t>::max();
+      ring->submit_script.clear();
+      fail_unregister(0);
+      if (worker->phase_ == Worker::Phase::Running) {
+        mailbox.post(Shutdown{Millis{0}});
+        notify_mailbox();
+        step();
+      }
+      for (unsigned attempt = 0; !worker->done_ && attempt < 12; ++attempt) {
+        complete_remaining();
+        step();
+      }
+      EXPECT_TRUE(worker->done_);
+      // On unexpected test failure the fake has no kernel borrowers. Dispose
+      // the fixture after recording the failure instead of fail-stopping CTest.
+      worker->done_ = true;
+    }
+    ring = nullptr;
     worker.reset();
     EXPECT_EQ(pthread_sigmask(SIG_SETMASK, &old_mask_, nullptr), 0);
   }
@@ -116,6 +153,10 @@ protected:
   void step() {
     ASSERT_FALSE(worker->done_);
     worker->run_once();
+    if (done()) {
+      EXPECT_TRUE(ring->operations_retired());
+      EXPECT_EQ(worker->buffers_->invalid_transitions, 0U);
+    }
   }
   void notify_mailbox() {
     ring->complete(mailbox_tag, POLLIN, IORING_CQE_F_MORE);
@@ -134,10 +175,29 @@ protected:
     listener_cancel = queued(OpKind::Cancel, listener).tag;
   }
 
+  void complete_remaining(bool infrastructure_only = false) {
+    ring->flush();
+    for (const auto &op : ring->outstanding) {
+      const bool infra =
+          op.kind == OpKind::Mailbox || op.kind == OpKind::Tick ||
+          (op.kind == OpKind::Cancel && (op.tag.aux() == kAuxMailboxCancel ||
+                                         op.tag.aux() == kAuxTickCancel));
+      if ((!infrastructure_only || infra) && !ring->completion_queued(op.tag)) {
+        ring->complete(op.tag,
+                       op.kind == OpKind::Cancel ? -ENOENT : -ECANCELED);
+      }
+    }
+  }
+
   void expect_clean(unsigned closed = 1) {
-    // Let the production loop process the final batch and any re-listed
-    // exchange.
-    worker->run();
+    step(); // callers have supplied the final application completions
+    for (unsigned i = 0; !worker->done_ && i < 5; ++i) {
+      complete_remaining(true);
+      step();
+    }
+    EXPECT_TRUE(ring->queues_drained());
+    EXPECT_TRUE(ring->operations_retired());
+    EXPECT_FALSE(worker->buffers_->registered);
     EXPECT_TRUE(worker->done_);
     EXPECT_EQ(closed_count, closed);
     EXPECT_EQ(worker->connections_->live(), 0U);
@@ -158,6 +218,40 @@ protected:
     }
   }
 
+  FakeSubmission pending_kind(OpKind kind) const {
+    for (const auto &op : ring->pending) {
+      if (op.kind == kind) {
+        return op;
+      }
+    }
+    throw std::logic_error("expected worker submission missing");
+  }
+
+  void before_hard_deadline() {
+    worker->drain_deadline_ = Clock::now() - kIoRecoveryGrace + Millis{2000};
+    worker->check_shutdown_progress();
+    EXPECT_FALSE(worker->done_);
+  }
+  void shorten_watchdog() { worker->recovery_deadline_.arm(Millis{100}); }
+  void expire_recovery() {
+    worker->drain_deadline_ = Clock::now() - kIoRecoveryGrace;
+    worker->check_shutdown_progress();
+  }
+  void assert_oracle_rejects_missing_tick_pin() {
+    worker->tick_armed_ = false; // deliberate mutation of the worker's proof
+    EXPECT_TRUE(ring->queues_drained());
+    worker->check_shutdown_progress();
+    EXPECT_TRUE(worker->done_);
+    EXPECT_FALSE(ring->operations_retired());
+    ASSERT_EQ(ring->outstanding.size(), 1U);
+    EXPECT_EQ(ring->outstanding.front().kind, OpKind::Tick);
+  }
+  FakeBufferRing &buffers() { return *worker->buffers_; }
+  void fail_unregister(int error) {
+    worker->buffers_->unregister_error = error;
+  }
+  bool done() const { return worker->done_; }
+
   TlsTransportPool *tls_pool() const { return worker->tls_.get(); }
   uint32_t tls_live() const { return tls_pool() ? tls_pool()->live() : 0U; }
   std::shared_ptr<ReloadAck> reserve_tls() {
@@ -167,6 +261,42 @@ protected:
     step();
     EXPECT_TRUE(ack->done());
     return ack;
+  }
+  void expect_http_closing(Handle owner) {
+    worker->connections_->visit(PoolId::Http1, [&](auto &pool) {
+      auto *conn = pool.get(owner);
+      ASSERT_NE(conn, nullptr);
+      EXPECT_EQ(conn->core.state(), ConnCore::State::Closing);
+      EXPECT_GT(conn->core.inflight(), 0U);
+    });
+  }
+
+  // The fake worker follows run_once's CQ, timers, Exchange and TLS order.
+  uint64_t advance_tls(Millis elapsed) {
+    auto &ctx = *worker->ctx_;
+    ctx.now += elapsed;
+    ring->reap([this](const Cqe &cqe) { worker->dispatch(cqe); });
+    worker->timers_->advance(ctx.now, [&](TimerNode &node) {
+      EXPECT_TRUE(worker->connections_->on_timer(ctx, node.pool, node.owner,
+                                                 node.kind));
+    });
+    const auto closes = get(metrics.closes[static_cast<size_t>(Errc::Timeout)]);
+    worker->drain_exchanges();
+    tls_pool()->drain([&](ConnRef owner) {
+      EXPECT_TRUE(worker->connections_->on_tls(ctx, owner));
+    });
+    (void)retry_visits();
+    worker->reap_closed();
+    return closes;
+  }
+
+  void expire_connect_timer() {
+    worker->ctx_->now += Millis{1000};
+    worker->timers_->advance(worker->ctx_->now, [this](TimerNode &node) {
+      EXPECT_EQ(node.kind, DeadlineKind::UpstreamConnect);
+      EXPECT_TRUE(worker->connections_->on_timer(*worker->ctx_, node.pool,
+                                                 node.owner, node.kind));
+    });
   }
   void expire_handshake() {
     worker->timers_->advance(
@@ -178,11 +308,25 @@ protected:
         });
   }
   void feed(OpTag tag, std::span<const std::byte> bytes) {
-    (void)worker->buffers_->fill(0, bytes);
+    constexpr uint16_t bid = 3;
+    ASSERT_TRUE(worker->buffers_->select(bid, bytes));
     ring->complete(tag, static_cast<int32_t>(bytes.size()),
-                   IORING_CQE_F_BUFFER);
+                   IORING_CQE_F_BUFFER | (bid << IORING_CQE_BUFFER_SHIFT));
     step();
   }
+
+  Handle add_fake_listener(ListenerId id, FdOwner fd, bool armed) {
+    const auto [h, slot] = worker->listeners_->create(id, std::move(fd));
+    if (slot && armed) {
+      worker->arm_accept(h, *slot);
+    }
+    return h;
+  }
+  uint32_t listener_capacity() const { return worker->listeners_->capacity(); }
+  Handle listener_handle(ListenerId id) const {
+    return worker->find_listener(id);
+  }
+  unsigned retry_visits() { return worker->retry_cancels(); }
 
   sigset_t old_mask_{};
   Mailbox mailbox;
@@ -223,6 +367,548 @@ TEST_F(WorkerRingTest, ExpiredDrainWaitsForCancelledSend) {
   ring->complete(listener_cancel, 0);
   expect_clean();
   EXPECT_EQ(get(metrics.bytes_out), 0U);
+}
+
+class M503Dial : public WorkerRingTest {
+protected:
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(start_worker());
+    auto config = std::make_shared<ConfigSnapshot>();
+    auto &upstream = config->upstreams.emplace_back();
+    upstream.connect_timeout = Millis{500};
+    upstream.id = UpstreamId{1};
+    upstream.backends.push_back(*Endpoint::parse("127.0.0.1:12345"));
+    auto &spec = config->listeners.emplace_back();
+    spec.id = ListenerId{1};
+    spec.protocol = ProtocolKind::L4;
+    spec.upstream_id = upstream.id;
+    listener = ::dup(mailbox.event_fd());
+    ASSERT_GE(listener, 0);
+    ApplyConfig apply{config, {}, {}, {}};
+    apply.upstreams = UpstreamPool::prepare(*config);
+    apply.add.push_back({spec.id, FdOwner(listener)});
+    mailbox.post(std::move(apply));
+    notify_mailbox();
+    step();
+    accept_tag = queued(OpKind::Accept, listener).tag;
+    client = ::dup(mailbox.event_fd());
+    ASSERT_GE(client, 0);
+    ring->complete(accept_tag, client, IORING_CQE_F_MORE);
+    step();
+    connect = pending_kind(OpKind::Connect);
+    timeout = pending_kind(OpKind::LinkTimeout);
+    peer = connect.fd;
+    ASSERT_NE(connect.buf, nullptr);
+    ASSERT_NE(timeout.buf, nullptr);
+  }
+
+  FakeSubmission connect{}, timeout{};
+  int peer{-1};
+};
+
+class M503Relay : public M503Dial {
+protected:
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(M503Dial::SetUp());
+    ring->complete(connect.tag, 0);
+    step(); // both SQEs submitted, CONNECT completes first
+    EXPECT_EQ(get(metrics.upstream_connect_ok), 0U);
+    ring->complete(timeout.tag, -ECANCELED);
+    step();
+    EXPECT_EQ(get(metrics.upstream_connect_ok), 1U);
+  }
+};
+
+TEST_F(M503Dial, PartialSubmitOrphanRejectsSuccessfulConnect) {
+  ring->submit_script.push_back({1, EINTR});
+  step();
+  ASSERT_EQ(ring->pending.size(), 1U);
+  EXPECT_EQ(ring->pending.front().tag.raw, timeout.tag.raw);
+  tick_without_mailbox();
+  step(); // FakeRing independently generates the orphan's -EINVAL
+  EXPECT_NE(::fcntl(peer, F_GETFD), -1); // CONNECT still owns the fd
+  ring->complete(connect.tag, 0);
+  step(); // a late success cannot revive the dial
+  EXPECT_EQ(get(metrics.upstream_connect_ok), 0U);
+  EXPECT_EQ(get(metrics.upstream_connect_fail), 1U);
+  EXPECT_NE(::fcntl(peer, F_GETFD), -1); // cancellation owns the fd
+  shutdown(Millis{0});
+  complete_remaining();
+  expect_clean();
+}
+
+TEST_F(M503Dial, KernelTimeoutWinsOverConnectSuccess) {
+  ring->complete(timeout.tag, -ETIME);
+  step();
+  EXPECT_NE(::fcntl(peer, F_GETFD), -1);
+  EXPECT_EQ(get(metrics.upstream_connect_fail), 1U);
+  const auto cancel_peer = queued(OpKind::Cancel, peer);
+  const auto cancel_client = queued(OpKind::Cancel, client);
+  ring->complete(connect.tag, 0);
+  step();
+  EXPECT_EQ(get(metrics.upstream_connect_ok), 0U);
+  EXPECT_EQ(get(metrics.upstream_connect_fail), 1U);
+  EXPECT_NE(::fcntl(peer, F_GETFD), -1);
+  ring->complete(cancel_peer.tag, -ENOENT);
+  ring->complete(cancel_client.tag, -ENOENT);
+  step();
+  EXPECT_EQ(::fcntl(peer, F_GETFD), -1);
+}
+
+TEST_F(M503Dial, WheelExpiryDuringSaturationPinsDialThroughFailedCancel) {
+  ring->flush();
+  ring->sq_capacity = 0;
+  expire_connect_timer();
+  EXPECT_EQ(get(metrics.upstream_connect_fail), 1U);
+  EXPECT_NE(::fcntl(peer, F_GETFD), -1);
+  EXPECT_NE(::fcntl(client, F_GETFD), -1);
+  ring->sq_capacity = ~0U;
+  tick_without_mailbox();
+  step();
+  const auto cancel = queued(OpKind::Cancel, peer);
+  const auto primary_cancel = queued(OpKind::Cancel, client);
+  ring->complete(cancel.tag, -ENOENT);
+  ring->complete(primary_cancel.tag, -EALREADY);
+  step();
+  EXPECT_NE(::fcntl(peer, F_GETFD), -1);
+  EXPECT_EQ(get(metrics.conns_live), 1U);
+  ring->complete(connect.tag, 0);
+  ring->complete(timeout.tag, -ECANCELED);
+  step();
+  EXPECT_EQ(get(metrics.upstream_connect_ok), 0U);
+  EXPECT_EQ(get(metrics.upstream_connect_fail), 1U);
+  EXPECT_EQ(::fcntl(peer, F_GETFD), -1);
+}
+
+TEST_F(M503Relay, LateReceiveAndSendPinBothFdsAndChunkAfterHardStop) {
+  const auto reverse_recv = queued(OpKind::Recv, peer);
+  constexpr std::string_view data = "relayed";
+  feed(queued(OpKind::Recv, client).tag, std::as_bytes(std::span(data)));
+  const auto output = queued(OpKind::Send, peer);
+  const auto *pinned = static_cast<const char *>(output.buf);
+  ASSERT_EQ(std::string_view(pinned, output.len), data);
+  const auto forward_recv = queued(OpKind::Recv, client);
+  shutdown(Millis{0});
+  const auto peer_cancel = queued(OpKind::Cancel, peer);
+  const auto client_cancel = queued(OpKind::Cancel, client);
+  ring->complete(peer_cancel.tag, 1);
+  ring->complete(listener_cancel, 0);
+  ring->complete(accept_tag, -ECANCELED);
+  step();
+  before_hard_deadline();
+  EXPECT_EQ(std::string_view(pinned, output.len), data);
+  EXPECT_GT(get(metrics.relay_chunks_in_use), 0U);
+  feed(reverse_recv.tag, {});
+  ring->complete(forward_recv.tag, -ECANCELED);
+  ring->complete(output.tag, -ECANCELED);
+  step();
+  EXPECT_NE(fcntl(peer, F_GETFD), -1);
+  EXPECT_NE(fcntl(client, F_GETFD), -1);
+  ring->complete(client_cancel.tag, -ENOENT);
+  expect_clean();
+  EXPECT_EQ(fcntl(peer, F_GETFD), -1);
+}
+
+using M503Http1 = WorkerRingTest;
+
+TEST_F(M503Http1, HardStopKeepsStageAndFdUntilTerminalAndRetriesUnregister) {
+  const auto bytes =
+      std::span(static_cast<const std::byte *>(send.buf), send.len);
+  const std::vector<std::byte> original(bytes.begin(), bytes.end());
+  shutdown(Millis{0});
+  const auto cancel = queued(OpKind::Cancel, client);
+  ring->complete(cancel.tag, -EALREADY);
+  ring->complete(listener_cancel, 0);
+  step();
+  before_hard_deadline();
+
+  const int late = ::dup(mailbox.event_fd());
+  ASSERT_GE(late, 0);
+  ring->cq_capacity = 1;
+  ring->complete(accept_tag, late, IORING_CQE_F_MORE);
+  ring->complete(accept_tag, -ECANCELED);
+  step();
+  EXPECT_EQ(fcntl(late, F_GETFD), -1);
+  EXPECT_NE(fcntl(listener, F_GETFD), -1);
+  EXPECT_NE(fcntl(client, F_GETFD), -1);
+  EXPECT_TRUE(std::ranges::equal(bytes, original));
+  step();
+  EXPECT_EQ(fcntl(listener, F_GETFD), -1);
+
+  ring->complete(send.tag, -ECANCELED);
+  step();
+  EXPECT_EQ(fcntl(client, F_GETFD), -1);
+  FdOwner reused_owner(::fcntl(mailbox.event_fd(), F_DUPFD_CLOEXEC, client));
+  ASSERT_EQ(reused_owner.get(), client);
+  fail_unregister(EIO);
+  for (unsigned i = 0; i < 5; ++i) {
+    complete_remaining(true);
+    step();
+  }
+  EXPECT_TRUE(ring->queues_drained());
+  EXPECT_FALSE(done());
+  EXPECT_NE(fcntl(reused_owner.get(), F_GETFD), -1);
+  fail_unregister(0);
+  step();
+  EXPECT_TRUE(done());
+}
+
+TEST_F(M503Http1, UnregisterThenRingThenSlabAfterTerminalCompletions) {
+  std::vector<std::string_view> events;
+  events.reserve(3);
+  buffers().before_unregister = [&] {
+    EXPECT_TRUE(ring->operations_retired());
+    EXPECT_EQ(buffers().pending_count(), 0U);
+    EXPECT_EQ(::fcntl(client, F_GETFD), -1);
+    EXPECT_EQ(::fcntl(listener, F_GETFD), -1);
+    events.push_back("unregister");
+  };
+  const auto *group = &buffers();
+  ring->before_destroy = [&, group] {
+    EXPECT_FALSE(group->registered);
+    events.push_back("ring");
+  };
+  buffers().before_destroy = [&] { events.push_back("slab"); };
+  shutdown(Millis{0});
+  complete_remaining();
+  expect_clean();
+  ring = nullptr;
+  worker.reset();
+  EXPECT_EQ(events,
+            (std::vector<std::string_view>{"unregister", "ring", "slab"}));
+}
+
+TEST_F(M503Http1, TeardownDetachesObserversAfterInjectedException) {
+  unsigned calls = 0;
+  try {
+    auto state = std::make_shared<bool>(true);
+    ring->before_destroy = [state, &calls] { ++calls; };
+    buffers().before_unregister = [state, &calls] { ++calls; };
+    buffers().before_destroy = [state, &calls] { ++calls; };
+    throw std::logic_error("observer scope exit");
+  } catch (const std::logic_error &) {
+    cleanup_worker();
+  }
+  EXPECT_EQ(calls, 0U);
+}
+
+TEST_F(M503Http1, MissingCompletionTriggersStandaloneFailStop) {
+  EXPECT_EXIT(
+      {
+        shutdown(Millis{0});
+        if (done() || ::fcntl(client, F_GETFD) < 0 ||
+            get(metrics.conns_live) != 1 || ::testing::Test::HasFailure()) {
+          std::_Exit(2);
+        }
+        worker->run(); // No clock injection: a target remains outstanding.
+        std::_Exit(3);
+      },
+      ::testing::ExitedWithCode(kIoFailStopExit),
+      "predicate=outstanding_owners");
+}
+
+TEST_F(M503Http1, WatchdogExpiresWhileRecoveryIterationIsBlocked) {
+  EXPECT_EXIT(
+      {
+        shutdown(Millis{0});
+        shorten_watchdog();
+        ring->after_batch = [] { (void)::poll(nullptr, 0, -1); };
+        worker->run();
+        std::_Exit(3);
+      },
+      ::testing::KilledBySignal(SIGKILL), "");
+}
+
+TEST_F(M503Http1, FatalEnterSkipsOrdinaryTeardown) {
+  EXPECT_EXIT(
+      {
+        ring->submit_script.push_back({0, EIO});
+        worker->run();
+        std::_Exit(3);
+      },
+      ::testing::ExitedWithCode(kIoFailStopExit),
+      "predicate=ring_enter.*errno=5");
+}
+
+TEST_F(M503Http1, ServingExceptionDoesNotReplayBatch) {
+  EXPECT_EXIT(
+      {
+        ring->after_batch = [] { throw std::logic_error("dispatch fault"); };
+        tick_without_mailbox();
+        worker->run();
+        std::_Exit(3);
+      },
+      ::testing::ExitedWithCode(kIoFailStopExit),
+      "predicate=serving_exception");
+}
+
+TEST_F(M503Http1, LostCompletionPreventsSuccessfulTeardown) {
+  EXPECT_EXIT(
+      {
+        ring->lost_entries_fault = true;
+        ring->submit_script.push_back({0, EBADR});
+        step();
+        complete_remaining();
+        step();
+        if (done() || !ring->operations_retired()) {
+          std::_Exit(2);
+        }
+        expire_recovery();
+        std::_Exit(3);
+      },
+      ::testing::ExitedWithCode(kIoFailStopExit),
+      "predicate=ownership_integrity.*ownership_error=1");
+}
+
+TEST_F(M503Http1, PermanentUnregisterFailureRetainsErrno) {
+  EXPECT_EXIT(
+      {
+        fail_unregister(EIO);
+        shutdown(Millis{0});
+        for (unsigned i = 0; i < 5 && !done(); ++i) {
+          complete_remaining();
+          step();
+        }
+        if (done() || !ring->operations_retired()) {
+          std::_Exit(2);
+        }
+        expire_recovery();
+        std::_Exit(3);
+      },
+      ::testing::ExitedWithCode(kIoFailStopExit),
+      "predicate=buffer_unregister category=internal errno=5.*available=4 "
+      "total=4 pending=0");
+}
+
+TEST(M503Recovery, ClosedStderrStillExitsProcess) {
+  EXPECT_EXIT(
+      {
+        ::close(STDERR_FILENO);
+        io_fail_stop("injected failure");
+      },
+      ::testing::ExitedWithCode(kIoFailStopExit), "");
+}
+
+TEST(M503Recovery, FullBlockingStderrCannotDelayFailStop) {
+  EXPECT_EXIT(
+      {
+        int fd[2];
+        if (::pipe2(fd, O_CLOEXEC | O_NONBLOCK) != 0) {
+          std::_Exit(2);
+        }
+        char buffer[4096]{};
+        while (::write(fd[1], buffer, sizeof(buffer)) > 0) {
+        }
+        if (errno != EAGAIN || ::dup2(fd[1], STDERR_FILENO) < 0 ||
+            ::fcntl(STDERR_FILENO, F_SETFL, 0) < 0) {
+          std::_Exit(3);
+        }
+        io_fail_stop("injected failure");
+      },
+      ::testing::KilledBySignal(SIGKILL), "");
+}
+
+TEST_F(M503Http1, IndependentOracleDetectsMissingOwnershipPin) {
+  EXPECT_EXIT(
+      {
+        shutdown(Millis{0});
+        ring->flush();
+        const auto tick = OpTag::make(OpKind::Tick, 0, 0);
+        for (const auto &op : ring->outstanding) {
+          if (op.tag.raw != tick.raw) {
+            ring->complete(op.tag, -ECANCELED);
+          }
+        }
+        step();
+        step(); // deliver Exchange work scheduled by slot retirement
+        if (done()) {
+          std::_Exit(2);
+        }
+        assert_oracle_rejects_missing_tick_pin();
+        std::_Exit(::testing::Test::HasFailure() ? 3 : 0);
+      },
+      ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(M503Http1, CancelQueueSaturationAndRetriedPartialSubmit) {
+  ring->sq_capacity = 0;
+  mailbox.post(Shutdown{Millis{0}});
+  notify_mailbox();
+  step();
+  before_hard_deadline();
+  EXPECT_NE(fcntl(client, F_GETFD), -1);
+  ring->sq_capacity = ~0U;
+  step();
+  ASSERT_GE(ring->pending.size(), 2U);
+  const auto remaining = ring->pending.size();
+  ring->submit_script.push_back({1, EBUSY});
+  step();
+  EXPECT_EQ(ring->pending.size(), remaining - 1);
+  ring->submit_script.push_back({0, EINTR});
+  step();
+  EXPECT_EQ(ring->pending.size(), remaining - 1);
+  ring->submit_script.push_back({1});
+  step();
+  EXPECT_EQ(ring->pending.size(), remaining - 2);
+  complete_remaining();
+  expect_clean();
+}
+
+class M503Listener : public WorkerRingTest {
+protected:
+  void SetUp() override { ASSERT_NO_FATAL_FAILURE(start_worker()); }
+};
+
+TEST_F(M503Listener, FullPoolReplacesListenerWithNoOutstandingOperations) {
+  const ListenerId old_id{1};
+  const ListenerId new_id{listener_capacity() + 1};
+  listener = ::dup(mailbox.event_fd());
+  ASSERT_GE(listener, 0);
+  const Handle previous = add_fake_listener(old_id, FdOwner(listener), false);
+  ASSERT_TRUE(previous.valid());
+  for (uint32_t i = 2; i <= listener_capacity(); ++i) {
+    ASSERT_TRUE(add_fake_listener(ListenerId{i}, FdOwner(), false).valid());
+  }
+
+  const int replacement = ::dup(mailbox.event_fd());
+  ASSERT_GE(replacement, 0);
+  auto config = std::make_shared<ConfigSnapshot>();
+  config->listeners.emplace_back().id = new_id;
+  auto ack = std::make_shared<ReloadAck>(1);
+  ApplyConfig apply{config, {}, {}, ack};
+  apply.remove.push_back(old_id);
+  apply.add.push_back({new_id, FdOwner(replacement)});
+  mailbox.post(std::move(apply));
+  notify_mailbox();
+  step();
+
+  ASSERT_TRUE(ack->done());
+  EXPECT_EQ(ack->failures(), 0U);
+  EXPECT_EQ(::fcntl(listener, F_GETFD), -1);
+  const Handle current = listener_handle(new_id);
+  EXPECT_FALSE(listener_handle(old_id).valid());
+  ASSERT_TRUE(current.valid());
+  EXPECT_EQ(current.index, previous.index);
+  EXPECT_NE(current.gen, previous.gen);
+  EXPECT_EQ(queued(OpKind::Accept, replacement).tag.raw,
+            OpTag::make(OpKind::Accept, current).raw);
+  // A deliberately stale accept must never reach the new generation.
+  EXPECT_EXIT(
+      {
+        const int late = ::dup(mailbox.event_fd());
+        if (late < 0) {
+          std::_Exit(2);
+        }
+        ring->complete(OpTag::make(OpKind::Accept, previous), late);
+        step();
+        std::_Exit(::fcntl(late, F_GETFD) < 0 && errno == EBADF &&
+                           ::fcntl(replacement, F_GETFD) >= 0 &&
+                           get(metrics.stale_events) == 1 &&
+                           ring->ledger_errors == 1
+                       ? 0
+                       : 3);
+      },
+      ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(M503Listener, SaturatedRetryVisitsOnlyOneBudgetAndResumesInOrder) {
+  ring->sq_capacity = ~0U;
+  std::vector<Handle> handles;
+  for (uint32_t i = 1; i <= listener_capacity(); ++i) {
+    const Handle h = add_fake_listener(ListenerId{i}, FdOwner(), true);
+    ASSERT_TRUE(h.valid());
+    handles.push_back(h);
+  }
+  ring->flush();
+  ring->sq_capacity = 0;
+  mailbox.post(Shutdown{Millis{0}});
+  notify_mailbox();
+  step();                         // first 32 visits, all fail
+  EXPECT_EQ(retry_visits(), 32U); // next 32 visits, all fail
+  ring->sq_capacity = 32;
+  EXPECT_EQ(retry_visits(), 32U); // start from entry 64
+  ASSERT_EQ(ring->pending.size(), 32U);
+  for (unsigned i = 0; i < 32; ++i) {
+    EXPECT_EQ(ring->pending[i].tag.raw,
+              OpTag::make(OpKind::Cancel, handles[64 + i], kAuxWorker).raw);
+  }
+  // Terminal accepts can retire queued retry nodes before another visit.
+  ring->sq_capacity = ~0U;
+  complete_remaining();
+  step();
+  EXPECT_TRUE(ring->pending.empty());
+  EXPECT_EQ(retry_visits(), 0U);
+  EXPECT_TRUE(ring->operations_retired());
+}
+
+TEST(M503BufferRing, SelectedLeasedReturnedAndPublishedAreDistinct) {
+  FakeBufferRing buffers(4, 32, 7);
+  const auto data = std::as_bytes(std::span(std::string_view("bid 3")));
+  ASSERT_TRUE(buffers.select(3, data));
+  ASSERT_TRUE(buffers.select(1, {}));
+  const auto expect_busy = [&] {
+    const auto result = buffers.unregister();
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().sys, EBUSY);
+  };
+  expect_busy();                            // undispatched
+  EXPECT_FALSE(buffers.take(2, 0).valid()); // wrong CQE BID
+  auto lease = buffers.take(3, static_cast<uint32_t>(data.size()));
+  ASSERT_TRUE(lease.valid());
+  EXPECT_EQ(lease.id(), 3U);
+  EXPECT_TRUE(std::ranges::equal(lease.bytes(), data));
+  FakeBufferRing::Lease moved = std::move(lease);
+  EXPECT_FALSE(lease.valid());
+  auto other = buffers.take(1, 0);
+  ASSERT_TRUE(other.valid());
+  EXPECT_FALSE(buffers.recycle(1, moved)); // BID 1 belongs to a different lease
+  expect_busy();                           // leases
+  other = std::move(moved); // returns BID 1, keeps BID 3 borrowed
+  EXPECT_FALSE(moved.valid());
+  EXPECT_EQ(other.id(), 3U);
+  other.release();
+  other.release();
+  EXPECT_FALSE(buffers.recycle(3, other)); // duplicate return
+  EXPECT_EQ(buffers.pending_count(), 2U);
+  EXPECT_FALSE(buffers.select(3, data));
+  expect_busy(); // returned, unpublished
+  buffers.publish();
+  EXPECT_EQ(buffers.pending_count(), 0U);
+  ASSERT_TRUE(buffers.select(3, data)); // recycled and published
+  buffers.take(3, 0).release();
+  buffers.publish();
+  EXPECT_EQ(buffers.invalid_transitions, 4U);
+  EXPECT_TRUE(buffers.unregister());
+}
+
+TEST(M503FakeRing, TransportEmptinessAndZcTerminalIdentityAreIndependent) {
+  FakeRing ring;
+  ring.track_operations = true;
+  const auto tag = OpTag::make(OpKind::SendZc, 1, 1);
+  std::byte data{};
+  ASSERT_TRUE(ring.send_zc(3, &data, 1, tag));
+  ring.flush();
+  EXPECT_TRUE(ring.queues_drained());
+  EXPECT_FALSE(ring.operations_retired());
+  ring.complete(tag, 1, IORING_CQE_F_MORE);
+  ring.reap([](const Cqe &) {});
+  EXPECT_TRUE(ring.queues_drained());
+  EXPECT_FALSE(ring.operations_retired());
+  ring.complete(tag, 0, IORING_CQE_F_NOTIF);
+  ring.reap([](const Cqe &) {});
+  EXPECT_TRUE(ring.operations_retired());
+
+  ASSERT_TRUE(ring.send_zc(-1, &data, 1, tag));
+  ring.flush();
+  ring.complete(tag, -EBADF);
+  ring.reap([](const Cqe &) {});
+  EXPECT_TRUE(ring.operations_retired());
+
+  ring.complete(tag, 0, IORING_CQE_F_NOTIF);
+  ring.reap([](const Cqe &) {});
+  EXPECT_EQ(ring.ledger_errors, 1U);
+  EXPECT_FALSE(ring.operations_retired());
+  EXPECT_FALSE(ring.lost_entries());
 }
 
 TEST_F(WorkerRingTest, MissingTlsPreparationDoesNotDispatchPlaintext) {
@@ -291,8 +977,10 @@ TEST_F(WorkerTlsStagingTest, PreparationTimeoutReleasesUnpublishedResources) {
 
 class WorkerTlsRingTest : public WorkerRingTest {
 protected:
-  void SetUp() override {
-    ASSERT_NO_FATAL_FAILURE(prepare_peer());
+  void SetUp() override { start_tls_worker(false); }
+
+  void start_tls_worker(bool proxy) {
+    ASSERT_NO_FATAL_FAILURE(prepare_peer(proxy));
     ASSERT_NO_FATAL_FAILURE(start_worker(tls_capacity(), tls_drain()));
     ASSERT_EQ(tls_pool(), nullptr);
     auto reservation = reserve_tls();
@@ -303,10 +991,24 @@ protected:
     spec.id = ListenerId{1};
     spec.protocol = ProtocolKind::Http1;
     spec.tls = "edge";
+    if (proxy) {
+      spec.route = "proxy";
+      auto &upstream = snapshot->upstreams.emplace_back();
+      upstream.id = UpstreamId{1};
+      upstream.connect_timeout = Millis{500};
+      upstream.backends.push_back(*Endpoint::parse("127.0.0.1:12345"));
+      auto &routes = snapshot->routes[spec.route];
+      routes.hosts.emplace("", 0);
+      routes.vhosts.emplace_back().exact.emplace(
+          "/", ProxyRoute{"origin", upstream.id});
+    }
     listener = ::dup(mailbox.event_fd());
     ASSERT_GE(listener, 0);
     ApplyConfig apply{snapshot, {}, {}, {}};
     apply.certificates = certificates_;
+    if (proxy) {
+      apply.upstreams = UpstreamPool::prepare(*snapshot);
+    }
     apply.tls_reservation = std::move(reservation);
     apply.add.push_back({spec.id, FdOwner(listener)});
     auto ack = std::make_shared<ReloadAck>(1);
@@ -322,7 +1024,25 @@ protected:
     EXPECT_TRUE(ack->done());
     EXPECT_EQ(ack->failures(), 0U);
     accept_tag = queued(OpKind::Accept, listener).tag;
-    client = accept_client();
+    if (proxy) {
+      FdOwner socket(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+      FdOwner peer(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+      sockaddr_in addr{};
+      addr.sin_family = AF_INET;
+      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      auto *sa = reinterpret_cast<sockaddr *>(&addr);
+      socklen_t len = sizeof(addr);
+      ASSERT_EQ(::bind(socket.get(), sa, len), 0);
+      ASSERT_EQ(::listen(socket.get(), 1), 0);
+      ASSERT_EQ(::getsockname(socket.get(), sa, &len), 0);
+      ASSERT_EQ(::connect(peer.get(), sa, len), 0);
+      client = ::accept4(socket.get(), nullptr, nullptr, SOCK_CLOEXEC);
+      ASSERT_GE(client, 0);
+      ring->complete(accept_tag, client, IORING_CQE_F_MORE);
+      step();
+    } else {
+      client = accept_client();
+    }
   }
 
   void TearDown() override {
@@ -333,6 +1053,7 @@ protected:
     std::vector<Message> abandoned;
     mailbox.drain(abandoned);
     abandoned.clear();
+    peer_.reset();
     certificates_.reset();
   }
 
@@ -347,11 +1068,12 @@ protected:
   virtual uint32_t tls_capacity() const { return 1; }
   virtual Millis tls_drain() const { return Millis{10000}; }
 
+  std::unique_ptr<SSL, decltype(&SSL_free)> peer_{nullptr, SSL_free};
   std::vector<std::byte> hello_;
   std::shared_ptr<const PreparedTls> certificates_;
 
 private:
-  void prepare_peer() {
+  void prepare_peer(bool retain) {
     auto control = test_tls_control_scope();
     ASSERT_TRUE(control);
     auto pem = testing::make_test_pem();
@@ -385,8 +1107,165 @@ private:
     std::size_t n = 0;
     ASSERT_EQ(BIO_read_ex(bio, hello_.data(), hello_.size(), &n), 1);
     ASSERT_EQ(n, hello_.size());
+    if (retain) {
+      peer_ = std::move(ssl);
+    }
   }
 };
+
+enum class TlsTimeoutOrder { WheelFirst, CqeFirst, PendingWireSend };
+
+class TlsProxyDeadline : public WorkerTlsRingTest,
+                         public ::testing::WithParamInterface<TlsTimeoutOrder> {
+protected:
+  void SetUp() override { start_tls_worker(true); }
+
+  void start_request() {
+    feed(queued(OpKind::Recv, client).tag, hello_);
+    const auto flight = queued(OpKind::Send, client);
+    std::vector<std::byte> ciphertext;
+    // Keep the client-side OpenSSL allocator separate from the worker arena.
+    std::thread([&] {
+      auto scope = test_tls_control_scope();
+      ASSERT_TRUE(scope);
+      size_t n{};
+      ASSERT_EQ(
+          BIO_write_ex(SSL_get_rbio(peer_.get()), flight.buf, flight.len, &n),
+          1);
+      ASSERT_EQ(n, flight.len);
+      ASSERT_EQ(SSL_do_handshake(peer_.get()), 1);
+      constexpr std::string_view request =
+          "GET / HTTP/1.1\r\nHost: test\r\n\r\n";
+      ASSERT_EQ(SSL_write_ex(peer_.get(), request.data(), request.size(), &n),
+                1);
+      ASSERT_EQ(n, request.size());
+      auto *out = SSL_get_wbio(peer_.get());
+      ciphertext.resize(BIO_ctrl_pending(out));
+      ASSERT_EQ(BIO_read_ex(out, ciphertext.data(), ciphertext.size(), &n), 1);
+      ASSERT_EQ(n, ciphertext.size());
+    }).join();
+    ASSERT_FALSE(HasFatalFailure());
+    ring->complete(flight.tag, static_cast<int32_t>(flight.len));
+    step();
+    // The receive can already have been submitted with the server flight.
+    auto recv = std::ranges::find_if(ring->outstanding, [&](const auto &op) {
+      return op.fd == client && op.kind == OpKind::Recv;
+    });
+    feed(recv == ring->outstanding.end() ? queued(OpKind::Recv, client).tag
+                                         : recv->tag,
+         ciphertext);
+    // Finish post-handshake tickets before exercising the application deadline.
+    for (unsigned i = 0; i < 4; ++i) {
+      ring->flush();
+      auto send_op =
+          std::ranges::find_if(ring->outstanding, [&](const auto &op) {
+            return op.fd == client && op.kind == OpKind::Send;
+          });
+      if (send_op == ring->outstanding.end()) {
+        step(); // process plaintext buffered alongside the client Finished
+        ring->flush();
+        return;
+      }
+      ring->complete(send_op->tag, static_cast<int32_t>(send_op->len));
+      step();
+    }
+    FAIL() << "post-handshake output did not drain";
+  }
+};
+
+TEST_P(TlsProxyDeadline, ClosingAndOwnershipUnderSqPressure) {
+  ASSERT_NO_FATAL_FAILURE(start_request());
+  const auto find_target = [&](OpKind kind) {
+    auto op = std::ranges::find(ring->outstanding, kind, &FakeSubmission::kind);
+    if (op == ring->outstanding.end()) {
+      throw std::logic_error("missing upstream target");
+    }
+    return *op;
+  };
+  const auto connect = find_target(OpKind::Connect);
+  const auto linked = find_target(OpKind::LinkTimeout);
+  const bool targets_live = GetParam() != TlsTimeoutOrder::CqeFirst;
+  if (!targets_live) {
+    ring->complete(connect.tag, -ECANCELED);
+    ring->complete(linked.tag, -ETIME);
+  }
+  ring->sq_capacity = 0;
+  EXPECT_EQ(advance_tls(Millis{600}), 0U);
+  ASSERT_TRUE(ring->pending.empty());
+  FakeSubmission wire;
+  std::vector<std::byte> saved;
+  if (GetParam() == TlsTimeoutOrder::PendingWireSend) {
+    ring->sq_capacity = 1;
+    advance_tls(Millis{100});
+    wire = queued(OpKind::Send, client);
+    const auto bytes = static_cast<const std::byte *>(wire.buf);
+    saved.assign(bytes, bytes + wire.len);
+    ring->flush();
+    ring->sq_capacity = 0;
+  }
+
+  EXPECT_EQ(advance_tls(Limits{}.idle_timeout + Millis{100}), 1U);
+  expect_http_closing(connect.tag.handle());
+  for (unsigned tick = 0; tick < 3; ++tick) {
+    EXPECT_EQ(advance_tls(Millis{100}), 1U);
+    EXPECT_TRUE(ring->pending.empty());
+    ASSERT_EQ(tls_live(), 1U);
+    EXPECT_NE(::fcntl(client, F_GETFD), -1);
+    if (targets_live) {
+      EXPECT_NE(::fcntl(connect.fd, F_GETFD), -1);
+    }
+  }
+  ring->sq_capacity = ~0U;
+  advance_tls(Millis{100});
+  ASSERT_EQ(ring->pending.size(), targets_live ? 2U : 1U);
+  for (const auto &op : ring->pending) {
+    EXPECT_EQ(op.kind, OpKind::Cancel);
+  }
+  const auto last = queued(OpKind::Cancel, client).tag;
+  ring->flush();
+  if (!saved.empty()) {
+    EXPECT_TRUE(std::equal(saved.begin(), saved.end(),
+                           static_cast<const std::byte *>(wire.buf)));
+  }
+  // Withhold the ingress cancel until every other connection CQE retires.
+  for (const auto &op : ring->outstanding) {
+    if (op.tag.pool() == PoolId::Http1 && op.tag.raw != last.raw) {
+      ring->complete(op.tag, op.kind == OpKind::Connect ? 0 : -ECANCELED);
+    }
+  }
+  advance_tls(Millis{100});
+  EXPECT_TRUE(ring->pending.empty());
+  EXPECT_NE(::fcntl(client, F_GETFD), -1);
+  EXPECT_EQ(tls_live(), 1U);
+  ring->complete(last, -ENOENT);
+  advance_tls(Millis{100});
+  EXPECT_TRUE(ring->pending.empty());
+  EXPECT_EQ(::fcntl(client, F_GETFD), -1);
+  EXPECT_EQ(::fcntl(connect.fd, F_GETFD), -1);
+  EXPECT_EQ(tls_live(), 0U);
+  EXPECT_EQ(get(metrics.upstream_connect_ok), 0U);
+  EXPECT_EQ(get(metrics.closes[static_cast<size_t>(Errc::Timeout)]), 1U);
+  EXPECT_EQ(get(metrics.conns_live), 0U);
+  shutdown(Millis{1000});
+  ring->complete(accept_tag, -ECANCELED);
+  ring->complete(listener_cancel, 0);
+  expect_clean();
+}
+
+INSTANTIATE_TEST_SUITE_P(M503, TlsProxyDeadline,
+                         ::testing::Values(TlsTimeoutOrder::WheelFirst,
+                                           TlsTimeoutOrder::CqeFirst,
+                                           TlsTimeoutOrder::PendingWireSend),
+                         [](const auto &p) {
+                           switch (p.param) {
+                           case TlsTimeoutOrder::WheelFirst:
+                             return "WheelFirst";
+                           case TlsTimeoutOrder::CqeFirst:
+                             return "CqeFirst";
+                           default:
+                             return "PendingWireSend";
+                           }
+                         });
 
 TEST_F(WorkerRingTest, TlsPreparationFailureAndExpiredRequestKeepServing) {
   const auto serving = get(metrics.config_generation);
@@ -618,6 +1497,29 @@ TEST_F(WorkerTlsRingTest, FragmentedHandshakeShortSendAndDrain) {
   EXPECT_EQ(tls_live(), 1U);
   EXPECT_NE(fcntl(client, F_GETFD), -1);
   ring->complete(suffix.tag, static_cast<int32_t>(suffix.len));
+  expect_clean();
+}
+
+using M503Tls = WorkerTlsRingTest;
+
+TEST_F(M503Tls, HardStopRetainsTlsWireAndLateProvidedBuffer) {
+  ASSERT_NO_FATAL_FAILURE(feed(queued(OpKind::Recv, client).tag, hello_));
+  const auto flight = queued(OpKind::Send, client);
+  const auto recv = queued(OpKind::Recv, client);
+  const auto bytes =
+      std::span(static_cast<const std::byte *>(flight.buf), flight.len);
+  const std::vector<std::byte> original(bytes.begin(), bytes.end());
+  shutdown(Millis{0});
+  ring->complete(queued(OpKind::Cancel, client).tag, -ENOENT);
+  ring->complete(listener_cancel, 0);
+  ring->complete(accept_tag, -ECANCELED);
+  step();
+  before_hard_deadline();
+  EXPECT_EQ(tls_live(), 1U);
+  EXPECT_TRUE(std::ranges::equal(bytes, original));
+  feed(recv.tag, {});
+  EXPECT_EQ(tls_live(), 1U);
+  ring->complete(flight.tag, -ECANCELED);
   expect_clean();
 }
 

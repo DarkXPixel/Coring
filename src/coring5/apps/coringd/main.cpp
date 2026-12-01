@@ -14,9 +14,11 @@
 #include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <poll.h>
 #include <string_view>
 #include <sys/signalfd.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 namespace {
@@ -25,6 +27,19 @@ void usage() {
   std::fputs(
       "usage: coringd --config FILE [--control SOCKET] [--check-config]\n",
       stderr);
+}
+
+// Use a separate nonblocking open file description for pipes and terminals.
+void log_line(std::string_view message) {
+  const int fd = ::open("/proc/self/fd/2", O_WRONLY | O_NONBLOCK | O_CLOEXEC |
+                                               O_APPEND | O_NOCTTY);
+  if (fd >= 0) {
+    (void)::write(fd, message.data(), message.size());
+    ::close(fd);
+  } else {
+    (void)::send(STDERR_FILENO, message.data(), message.size(),
+                 MSG_DONTWAIT | MSG_NOSIGNAL);
+  }
 }
 
 } // namespace
@@ -65,21 +80,21 @@ int main(int argc, char **argv) {
 
   Coring5::Daemon daemon(opts);
   if (auto r = daemon.start(); !r) {
-    std::fprintf(stderr, "coringd: %s\n", r.error().c_str());
+    log_line("coringd: " + r.error() + "\n");
     return 1;
   }
   if (opts.check_only) {
     std::puts("configuration OK");
     return 0;
   }
-  std::fprintf(stderr, "coringd: %s\n", daemon.status().c_str());
+  log_line("coringd: " + daemon.status() + "\n");
 
   auto next_ticket_check = Coring5::Clock::now();
   while (!daemon.stop_requested()) {
     if (const auto now = Coring5::Clock::now(); now >= next_ticket_check) {
       next_ticket_check = now + std::chrono::seconds{1};
       if (auto rotation = daemon.rotate_tickets(); !rotation) {
-        std::fprintf(stderr, "coringd: %s\n", rotation.error().c_str());
+        log_line("coringd: " + rotation.error() + "\n");
       }
     }
     pollfd p{sfd, POLLIN, 0};
@@ -91,16 +106,15 @@ int main(int argc, char **argv) {
       continue;
     }
     if (si.ssi_signo == SIGHUP) {
-      std::fprintf(stderr, "coringd: reload: %s\n", daemon.reload().c_str());
+      log_line("coringd: reload: " + daemon.reload() + "\n");
     } else {
       break;
     }
   }
 
-  std::fputs("coringd: shutting down\n", stderr);
   if (auto r = daemon.stop(); !r) {
-    std::fprintf(stderr, "coringd: access log: %s\n",
-                 std::strerror(r.error().sys));
+    log_line(std::string("coringd: access log: ") +
+             std::strerror(r.error().sys) + "\n");
     return 1;
   }
   return 0;

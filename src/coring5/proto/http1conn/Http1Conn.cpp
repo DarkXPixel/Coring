@@ -12,14 +12,15 @@ using Http1::SessionDeadline;
 
 class Http1TlsPlaintext final : public TlsPlaintext {
 public:
-  explicit Http1TlsPlaintext(Http1::ServerSession &session) noexcept
-      : session_(session) {}
+  explicit Http1TlsPlaintext(Http1::ServerSession &session,
+                             bool drain_timeout_response) noexcept
+      : session_(session), drain_timeout_response_(drain_timeout_response) {}
 
   bool receiving() const noexcept override {
-    return session_.rx() != Http1::RxState::Stopped;
+    return !drain_timeout_response_ && session_.rx() != Http1::RxState::Stopped;
   }
   uint32_t receive_credit() noexcept override {
-    return session_.prepare_recv();
+    return drain_timeout_response_ ? 0 : session_.prepare_recv();
   }
   void on_plaintext(std::span<const std::byte> bytes) noexcept override {
     session_.on_data(
@@ -42,6 +43,7 @@ public:
 
 private:
   Http1::ServerSession &session_;
+  bool drain_timeout_response_;
 };
 
 DeadlineKind to_kind(SessionDeadline k) noexcept {
@@ -266,8 +268,27 @@ void Http1Conn::arm_deadline(IoContext &ctx) {
   }
 }
 
+bool Http1Conn::stop_if_closing(IoContext &ctx) {
+  if (core.closing()) {
+    return true;
+  }
+  if (s_->hard_failed()) {
+    // A session abort takes effect even when the ring cannot queue cancels.
+    core.close(ctx, s_->close_reason());
+    return true;
+  }
+  return false;
+}
+
 void Http1Conn::sync(IoContext &ctx) {
-  if (core.closing() || (tls_ && !tls_->serving_plaintext())) {
+  if (stop_if_closing(ctx)) {
+    return;
+  }
+  auto *proxy = std::get_if<ProxyResponder>(&adapter_);
+  if (tls_ && !tls_->serving_plaintext()) {
+    if (proxy && proxy->dial_timed_out()) {
+      tls_->wake(); // no HTTP output to prioritize over peer cancellation
+    }
     return;
   }
   s_->refresh_limits(*ctx.limits);
@@ -276,12 +297,13 @@ void Http1Conn::sync(IoContext &ctx) {
   if (!s_->exchange().valid()) {
     response_text_.reset();
     response_status_ = 0;
-    if (!s_->closing()) {
+    if (!s_->closing() && !(proxy && proxy->dial_timed_out())) {
       adapter_.emplace<std::monostate>();
+      proxy = nullptr;
     }
   } else if (auto *file = std::get_if<FileResponder>(&adapter_)) {
     file->pump(ctx, core, *ctx.exchanges->get(s_->exchange()));
-  } else if (auto *proxy = std::get_if<ProxyResponder>(&adapter_)) {
+  } else if (proxy) {
     proxy->pump(ctx, core, *ctx.exchanges->get(s_->exchange()));
     // A final response can overtake an upload. Let the downstream finish,
     // then drain the outstanding peer CQE before reusing its send storage.
@@ -301,17 +323,28 @@ void Http1Conn::sync(IoContext &ctx) {
   if (core.closing()) {
     return;
   }
+  if (proxy && proxy->take_dial_timeout()) {
+    // Keep the responder in place while the peer operations retire.
+    s_->on_drain();
+    s_->on_exchange_events();
+  }
   if (tls_) {
     tls_->wake();
     return;
   }
+  const bool timeout_response = proxy && proxy->dial_timed_out();
   if (!send_inflight_) {
     const auto out = s_->next_send();
     if (!out.empty()) {
       if (!core.counted(ctx.ring.send(core.fd(), out.data(),
                                       static_cast<uint32_t>(out.size()),
                                       core.tag(OpKind::Send)))) {
-        core.close(ctx, Errc::Overloaded); // SQ exhausted: shed
+        if (timeout_response) {
+          arm_deadline(ctx);
+          proxy->schedule_dial_retry(ctx, core);
+        } else {
+          core.close(ctx, Errc::Overloaded); // SQ exhausted: shed
+        }
         return;
       }
       send_inflight_ = true;
@@ -323,7 +356,7 @@ void Http1Conn::sync(IoContext &ctx) {
     return;
   }
 
-  if (!recv_inflight_ && s_->prepare_recv() > 0) {
+  if (!timeout_response && !recv_inflight_ && s_->prepare_recv() > 0) {
     if (!core.counted(ctx.ring.recv_provided(core.fd(), ctx.buffers.bgid(),
                                              core.tag(OpKind::Recv)))) {
       core.close(ctx, Errc::Overloaded);
@@ -333,21 +366,36 @@ void Http1Conn::sync(IoContext &ctx) {
   }
 
   arm_deadline(ctx);
+  if (timeout_response) {
+    proxy->cancel_expired_connect(ctx, core);
+  }
 }
 
 void Http1Conn::on_tls(IoContext &ctx) {
-  if (core.closing()) {
+  if (stop_if_closing(ctx)) {
     return;
   }
   if (tls_->serving_plaintext()) {
     s_->refresh_limits(*ctx.limits);
   }
-  Http1TlsPlaintext application(*s_);
+  auto *proxy = std::get_if<ProxyResponder>(&adapter_);
+  const bool timeout_response =
+      proxy && proxy->dial_timed_out() && tls_->serving_plaintext();
+  if (timeout_response && !ctx.ring.has_sq_space()) {
+    arm_deadline(ctx);
+    proxy->schedule_dial_retry(ctx, core);
+    return;
+  }
+  Http1TlsPlaintext application(*s_, timeout_response);
   if (tls_->pump(ctx, core, application)) {
     sync(ctx);
   }
   if (!core.closing()) {
     arm_deadline(ctx);
+    proxy = std::get_if<ProxyResponder>(&adapter_);
+    if (proxy && proxy->dial_timed_out()) {
+      proxy->cancel_expired_connect(ctx, core);
+    }
   }
 }
 
@@ -359,9 +407,19 @@ void Http1Conn::on_cqe(IoContext &ctx, const Cqe &cqe,
     tls_->complete(ctx, core, cqe, lease);
     return;
   }
+  if (kind == OpKind::Connect || kind == OpKind::LinkTimeout ||
+      (kind == OpKind::Cancel && cqe.tag.aux() == kAuxDialCancel)) {
+    if (auto *proxy = std::get_if<ProxyResponder>(&adapter_)) {
+      auto *ex = s_->hard_failed() || (tls_ && !tls_->serving_plaintext())
+                     ? nullptr
+                     : ctx.exchanges->get(s_->exchange());
+      proxy->complete_dial(ctx, core, ex, cqe);
+    }
+    sync(ctx);
+    return;
+  }
   if (kind == OpKind::FileOpen || kind == OpKind::FileStat ||
-      kind == OpKind::Read || kind == OpKind::Connect ||
-      kind == OpKind::LinkTimeout || cqe.tag.aux() == kAuxPeer) {
+      kind == OpKind::Read || cqe.tag.aux() == kAuxPeer) {
     auto *ex = tls_ && !tls_->serving_plaintext()
                    ? nullptr
                    : ctx.exchanges->get(s_->exchange());
@@ -418,6 +476,18 @@ void Http1Conn::on_cqe(IoContext &ctx, const Cqe &cqe,
 }
 
 void Http1Conn::on_timer(IoContext &ctx, DeadlineKind kind) {
+  if (kind == DeadlineKind::UpstreamConnect) {
+    if (auto *proxy = std::get_if<ProxyResponder>(&adapter_)) {
+      auto *ex = s_->hard_failed() || (tls_ && !tls_->serving_plaintext())
+                     ? nullptr
+                     : ctx.exchanges->get(s_->exchange());
+      proxy->on_connect_deadline(ctx, core, ex);
+      if (proxy->dial_timed_out()) {
+        sync(ctx);
+      }
+    }
+    return;
+  }
   if (tls_ && tls_->on_timer(ctx, core, kind)) {
     return;
   }

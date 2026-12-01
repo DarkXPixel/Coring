@@ -138,3 +138,25 @@ TEST_F(Http1Handlers, LogsPipelinedRequestsAndRejectsSinkChangesOnReload) {
   EXPECT_FALSE(std::getline(log, row));
 }
 } // namespace
+
+using M503Http1Real = Http1Handlers;
+
+TEST_F(M503Http1Real, ForcedShutdownClosesActiveStaticResponse) {
+  CORING5_REQUIRE_RING();
+  constexpr auto size = 32U << 20;
+  std::ofstream(dir / "asset", std::ios::binary) << std::string(size, 'f');
+  Stack backend;
+  ASSERT_EQ(backend.start(
+                site("action=\"static_file\", root=\"" + dir.string() + "\"")),
+            "");
+  Client client(backend.port());
+  ASSERT_TRUE(client.send_all("GET /asset HTTP/1.1\r\nHost: site\r\n\r\n"));
+  ASSERT_EQ(client.recv_n(12), "HTTP/1.1 200");
+  backend.workers.shutdown(Millis{0});
+  EXPECT_LT(client.recv_n(size).size(), size);
+  EXPECT_EQ(backend.sum(&WorkerMetrics::conns_live), 0U);
+  EXPECT_EQ(backend.sum(&WorkerMetrics::relay_chunks_in_use), 0U);
+  EXPECT_EQ(backend.sum(&WorkerMetrics::buffers_free), 256U);
+  EXPECT_EQ(backend.sum(&WorkerMetrics::stale_events), 0U);
+  EXPECT_FALSE(Client(backend.port()).connected());
+}

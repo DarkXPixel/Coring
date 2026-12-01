@@ -40,7 +40,8 @@ public:
   [[nodiscard]] bool on_cqe(IoContext &ctx, const Cqe &cqe,
                             IoBufferRing::Lease &lease) {
     T *c = pool_.get(cqe.tag.handle());
-    if (c == nullptr) [[unlikely]] {
+    if (c == nullptr || c->core.inflight() == 0 ||
+        (cqe.tag.kind() == OpKind::Cancel && cqe.more())) [[unlikely]] {
       return false;
     }
     if (c->core.begin_cqe(cqe)) {
@@ -91,6 +92,13 @@ public:
   bool destroy(Handle h) noexcept { return pool_.destroy(h); }
 
   [[nodiscard]] T *get(Handle h) noexcept { return pool_.get(h); }
+
+  // Cold diagnostic. The caller caps the total number of inspected slots.
+  [[nodiscard]] uint32_t inflight_ops() {
+    uint32_t total = 0;
+    pool_.for_each([&](Handle, T &c) { total += c.core.inflight(); });
+    return total;
+  }
 
   [[nodiscard]] uint32_t live() const noexcept { return pool_.live(); }
   [[nodiscard]] uint32_t capacity() const noexcept { return pool_.capacity(); }

@@ -20,12 +20,16 @@ bool is_local_exhaustion(int err) noexcept {
          err == EADDRNOTAVAIL;
 }
 
-// Interrupted results carry no information about the backend either.
-bool is_transient(int err) noexcept { return err == EINTR || err == EAGAIN; }
+// An interrupted or canceled connect without timeout evidence says nothing
+// about the backend.
+bool is_transient(int err) noexcept {
+  return err == EINTR || err == EAGAIN || err == ECANCELED;
+}
 
 } // namespace
 
 DialStatus UpstreamDialer::fail(Errc why) noexcept {
+  timer_.cancel();
   failure_ = why;
   status_ = DialStatus::Failed;
   return status_;
@@ -33,21 +37,27 @@ DialStatus UpstreamDialer::fail(Errc why) noexcept {
 
 DialStatus UpstreamDialer::start(IoContext &ctx, ConnCore &core,
                                  UpstreamPool &pool, UpstreamId upstream,
-                                 uint32_t attempt_limit, Millis budget_limit,
-                                 BackendRef first) {
+                                 uint32_t attempt_limit,
+                                 TimePoint overall_deadline, BackendRef first) {
   pool_ = &pool;
   upstream_ = upstream;
   attempts_ = 0;
   pending_cqes_ = 0;
+  connect_pending_ = false;
   lease_.reset();
 
+  deadline_ = overall_deadline == TimePoint::max()
+                  ? ctx.now + pool.connect_timeout(upstream,
+                                                   ctx.limits->connect_timeout)
+                  : overall_deadline;
+  if (ctx.now >= deadline_) {
+    return fail(Errc::Timeout);
+  }
   const uint32_t backends = pool.backend_count(upstream);
   if (backends == 0) {
     return fail(Errc::UpstreamUnavailable);
   }
   max_attempts_ = std::clamp(attempt_limit, 1u, std::min(kMaxAttempts, backends));
-  budget_ = std::min(budget_limit, pool.connect_timeout(upstream, ctx.limits->connect_timeout));
-  deadline_ = ctx.now + budget_;
   status_ = DialStatus::Pending;
   attempt(ctx, core, first);
   return status_;
@@ -83,12 +93,14 @@ void UpstreamDialer::attempt(IoContext &ctx, ConnCore &core, BackendRef first) {
 
   // Slice the remaining budget over the attempts still allowed, so the whole
   // phase stays within ONE connect timeout.
-  const auto remaining = std::max(
-      std::chrono::duration_cast<Nanos>(deadline_ - ctx.now), Nanos{1'000'000});
+  const auto remaining = std::chrono::duration_cast<Nanos>(deadline_ - ctx.now);
   const auto slice = remaining / (max_attempts_ - attempts_);
+  attempt_deadline_ = ctx.now + slice;
+  // Linux steady_clock and IORING_TIMEOUT_ABS both use CLOCK_MONOTONIC.
+  const auto absolute = attempt_deadline_.time_since_epoch();
   connect_ts_.tv_sec =
-      std::chrono::duration_cast<std::chrono::seconds>(slice).count();
-  connect_ts_.tv_nsec = (slice % std::chrono::seconds{1}).count();
+      std::chrono::duration_cast<std::chrono::seconds>(absolute).count();
+  connect_ts_.tv_nsec = (absolute % std::chrono::seconds{1}).count();
 
   // No operation is in flight on the previous socket (settle() waited for both
   // CQEs), so replacing it closes an idle fd (I3).
@@ -99,38 +111,81 @@ void UpstreamDialer::attempt(IoContext &ctx, ConnCore &core, BackendRef first) {
   if (!core.counted(ctx.ring.connect_with_timeout(
                         core.peer_fd(), target_.sa(), target_.len, &connect_ts_,
                         core.tag(OpKind::Connect),
-                        core.tag(OpKind::LinkTimeout)),
+                        core.tag(OpKind::LinkTimeout), IORING_TIMEOUT_ABS),
                     2)) {
     lease_.reset();
     fail(Errc::Overloaded); // SQ exhausted: shed
     return;
   }
   pending_cqes_ = 2;
+  connect_pending_ = true;
   connect_res_ = 0;
+  kernel_timed_out_ = false;
+  timer_.kind = DeadlineKind::UpstreamConnect;
+  timer_.owner = core.handle();
+  timer_.pool = core.self().pool;
+  // The kernel enforces the per-attempt slice. The wheel enforces the
+  // overall budget even when a link or its CQE has not reached the worker.
+  ctx.timers.schedule(timer_, deadline_);
 }
 
 DialStatus UpstreamDialer::on_cqe(IoContext &ctx, ConnCore &core,
                                   const Cqe &cqe) {
+  if (!pending() || (cqe.tag.kind() != OpKind::Connect &&
+                     cqe.tag.kind() != OpKind::LinkTimeout)) {
+    return status_;
+  }
+  if (cqe.tag.kind() == OpKind::Connect) {
+    connect_pending_ = false;
+  }
+  --pending_cqes_;
   if (status_ != DialStatus::Pending) {
+    return status_; // only retire the operation after a logical outcome
+  }
+  // Give the overall deadline precedence over completion results, including
+  // a broken link. Retire this CQE first so cancellation sees the right target.
+  if (expire(ctx)) {
     return status_;
   }
   switch (cqe.tag.kind()) {
   case OpKind::Connect:
     connect_res_ = cqe.res;
-    [[fallthrough]];
+    break;
   case OpKind::LinkTimeout:
-    if (pending_cqes_ > 0 && --pending_cqes_ == 0) {
-      settle(ctx, core);
+    // On expiry Linux can return the cancellation attempt's result instead
+    // of -ETIME when CONNECT is already completing.
+    kernel_timed_out_ =
+        cqe.res == -ETIME || cqe.res == -ENOENT || cqe.res == -EALREADY;
+    if (cqe.res != -ECANCELED && !kernel_timed_out_) {
+      // A short submit can leave an orphan LINK_TIMEOUT (-EINVAL).
+      // Fail closed even if CONNECT succeeded. ConnCore owns all remaining
+      // CQEs.
+      inc(ctx.metrics.upstream_connect_fail);
+      fail(Errc::Internal);
+      core.close(ctx, Errc::Internal);
+      return status_;
+    }
+    if (kernel_timed_out_ && attempts_ == max_attempts_) {
+      // The kernel can observe expiry after the worker sampled ctx.now.
+      // With no further attempt, publish the timeout while CONNECT drains.
+      return timeout(ctx);
     }
     break;
   default:
-    break;
+    return status_;
+  }
+  if (!pending()) {
+    timer_.cancel();
+    settle(ctx, core);
   }
   return status_;
 }
 
 void UpstreamDialer::settle(IoContext &ctx, ConnCore &core) {
-  const int err = connect_res_ < 0 ? -connect_res_ : 0;
+  const int err = kernel_timed_out_ ||
+                          (connect_res_ == 0 && ctx.now >= attempt_deadline_)
+                      ? ETIMEDOUT
+                      : (connect_res_ < 0 ? -connect_res_ : 0);
   if (err == 0) {
     pool_->report(lease_.ref(), true, ctx.now);
     inc(ctx.metrics.upstream_connect_ok);
@@ -144,21 +199,41 @@ void UpstreamDialer::settle(IoContext &ctx, ConnCore &core) {
     fail(Errc::Overloaded);
     return;
   }
-  // -ECANCELED here is the LINK_TIMEOUT firing, which does count. Refused,
-  // unreachable, reset and timed out all count against the backend.
+  // Refused, unreachable, reset and timed out all count against the backend.
   if (!is_transient(err) && pool_->report(lease_.ref(), false, ctx.now)) {
     inc(ctx.metrics.upstream_ejections);
   }
   lease_.reset();
 
-  if (attempts_ < max_attempts_ && ctx.now < deadline_ &&
+  if (attempts_ < max_attempts_ &&
       core.state() == ConnCore::State::Active) {
     inc(ctx.metrics.upstream_retries);
     attempt(ctx, core);
     return;
   }
-  fail(err == ECANCELED || err == ETIMEDOUT ? Errc::Timeout
-                                            : Errc::UpstreamUnavailable);
+  fail(err == ETIMEDOUT ? Errc::Timeout : Errc::UpstreamUnavailable);
+}
+
+void UpstreamDialer::on_deadline(IoContext &ctx, ConnCore &core) {
+  if (expire(ctx)) {
+    core.close(ctx, Errc::Timeout);
+  }
+}
+
+bool UpstreamDialer::expire(IoContext &ctx) {
+  if (status_ != DialStatus::Pending || ctx.now < deadline_) {
+    return false;
+  }
+  timeout(ctx);
+  return true;
+}
+
+DialStatus UpstreamDialer::timeout(IoContext &ctx) {
+  inc(ctx.metrics.upstream_connect_fail);
+  if (pool_->report(lease_.ref(), false, ctx.now)) {
+    inc(ctx.metrics.upstream_ejections);
+  }
+  return fail(Errc::Timeout);
 }
 
 DialedUpstream UpstreamDialer::take(ConnCore &core) noexcept {

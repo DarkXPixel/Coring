@@ -44,6 +44,15 @@ public:
 
 private:
   friend class ConfigManager;
+  friend class WorkerGroupStartupTest;
+  struct StartupHooks {
+    void (*before_launch)(std::size_t){};
+    void (*before_init)(WorkerId){};
+    void (*after_rollback)(WorkerId){};
+  };
+  std::expected<void, std::string>
+  start_workers(const RuntimeConfig &rt, std::span<AccessLogRing> access_logs,
+                Millis startup_timeout, StartupHooks hooks);
 
   // Own the control-side anchors until the workers have joined.
   TlsGenerations tls_generations_;

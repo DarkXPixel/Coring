@@ -17,7 +17,7 @@ Approve numerical targets against deployment hardware before qualification. Hist
 | M0–M2 | Closed at recorded scope. Layering, CI, the real/FakeRing seam, worker lifecycle, daemon, Unix CLI, access logs and NUMA tooling exist. |
 | M3 | TCP relay implementation closed. Loopback and churn evidence is available. Physical-link acceptance and optional splice remain deferred. |
 | M4 | HTTP/1.1 closed at recorded scope. The current-harness one-hour fuzz refresh is deferred. |
-| **M5** | **Open.** Inbound HTTP/1 TLS 1.3, prepared certificates, counted transport and rotating tickets exist. Runtime safety, scaling, deployment qualification and upstream TLS are open. |
+| **M5** | **Open.** Inbound HTTP/1 TLS 1.3, prepared certificates, counted transport and rotating tickets exist. M5.03 is complete. Listener capacity, scaling, integrated deployment qualification and upstream TLS are open. |
 | M6–M7 | Partial foundations exist for config reload and hardening. Transaction, pressure and general Exchange gates are open. |
 | M8–M10 | Mandatory release work. H2/H3 placeholders, UDP relay and multiprotocol qualification are outside the verified implementation. |
 
@@ -101,7 +101,7 @@ Keep the implemented TLS 1.3 ingress and inline transport. **M5.03 is the first 
 | M5-C — Cryptographic backend research | Start M5.10 on the existing runtime alongside A and B. Attribute shared synchronization, actual waits, allocator ownership and retained mappings. Establish feasibility before backend-specific scaling work. |
 | M5-D — Scalable and bounded TLS runtime | M5.06 proves application-data exchange at 63, 64, 65 and 1,024 simultaneously established sessions on one worker, including admission, idle progress, reuse and bounded work. M5.07 budgets all worker classes and measures indivisible calls. M5.08 protects admitted work. Repeat M5.10 on the integrated runtime. |
 | M5-E — Complete upstream TLS | M5.11 verifies trust and peer identity. M5.12 pools complete sessions, fences incompatible idle sessions on worker apply and preserves active operations. M5.14 supplies retirement within M5. |
-| M5-F — Production qualification | M5.13 exercises both TLS hops on an approved profile. Require policy, interoperability, shutdown, overload, rotation, resource and latency gates. |
+| M5-F — Production qualification | M5.13 exercises both TLS hops on the sole [approved physical CachyOS host](OPERATIONS.md#approved-deployment-profile). Require policy, interoperability, shutdown, overload, rotation, resource and latency gates. |
 
 A kept-listener rotation must sustain valid handshakes. Include forced allocation failure, secure verification failure, full/resumed throughput, record throughput and worker tails. Deployment backend and numerical thresholds remain open. Keep kTLS optional and measure inline handshake cost before considering offload. [M5 tasks](../TODO.md#m5-03) · [Backend gates](ARCHITECTURE.md#tls-backend-qualification)
 

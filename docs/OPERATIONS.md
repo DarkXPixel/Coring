@@ -55,6 +55,18 @@ prints the error, exit 1). Exit codes: 0 clean shutdown, 1 start-up error, 2 usa
 sandboxing. Size `LimitNOFILE` for client and upstream fds, worker listeners and rings, idle upstreams, control sockets, files, overlapping reload generations and the progress reserve. Count both legs of an active TCP relay.
 Do not add a seccomp filter that blocks `io_uring_*`.
 
+### Shutdown escalation
+
+Startup has a 60-second monotonic process deadline. The daemon arms it before reading the configuration and keeps it through listener activation and control startup. A standalone WorkerGroup arms the same policy before allocating or launching workers and keeps it through rollback and join. This allowance covers initial memory population and concurrent worker setup. A reported initialization failure releases the barrier for rollback immediately, even when another worker is still initializing. A blocked initializer or join past the deadline causes SIGKILL. The startup timer is deleted after successful startup or completed rollback.
+
+A public C++ drain duration below zero requests immediate drain. Durations above 4,294,967,295 ms are capped at that limit, which matches the TOML range. A watchdog arm with a nonpositive duration uses 1 ms. Timer creation and arming failures exit the process with code 70. Successful cancellation of a timer before expiry prevents escalation. A fatal signal already generated at expiry can still terminate the process. After successful startup this watchdog is inactive until a protected recovery path begins.
+
+A forced close begins at `runtime.drain_timeout_ms`. The worker continues to retire target and cancellation CQEs. Stopping uses an EXT_ARG wait with a 10 ms timeout, independent of the worker tick CQE. It keeps the original unregister error while retrying. A clean exit means owner counts, CQEs, provided-buffer publication and unregister reconciled before destructors ran.
+
+If proof still fails five seconds after the drain deadline, or a fatal enter error or interrupted CQ batch makes further recovery unsafe, Coring emits a best-effort diagnostic and calls `std::_Exit(70)`. Linux libc uses process-wide exit and skips C++ teardown. The diagnostic includes the failed predicate, worker ID, error, live owners and operation counts. It reports `connection_ops=-1` above 4,096 configured connection slots to bound the diagnostic scan. A CLOCK_MONOTONIC process timer sends SIGKILL if recovery stops making userspace progress past the hard deadline plus 500 ms on a worker, or plus 1 s on the join side. Fatal diagnostic writes have their own 250 ms limit using the same timer mechanism. Timer setup failure takes immediate process exit. Process fail-stop provides emergency containment. An ordinary successful drain establishes in-process quiescence. Escalation deadlines govern the process termination request. Kernel reclamation can continue after that request. [Linux process exit](https://man7.org/linux/man-pages/man2/_exit.2.html) · [Linux timer delivery](https://man7.org/linux/man-pages/man2/timer_create.2.html)
+
+SIGTERM and admin shutdown both call the daemon stop path. The daemon stop deadline includes control-socket teardown and the worker join. A standalone WorkerGroup join also has a deadline even if a worker misses its shutdown message. For systemd-managed stops, leave room in `TimeoutStopSec` for the configured drain interval and six seconds of recovery. Standalone execution uses the same policy. A fatal record may be absent if stderr is closed or blocked. Capture both process exit status and stderr or service journal where available. [Worker ownership contract](INVARIANTS.md#io-ownership-and-quiescence)
+
 ### Sizing
 
 | Setting                                                                     | Guidance                                                                                                                                                                                                                                 |
@@ -156,6 +168,20 @@ Today reload can report OK with acked=false and status can show the published ge
 4. If the worker stays stalled, the operator selects a safe drain or supervised restart. Automatic drain is an explicit disabled-by-default option with its own operational timeout. If orderly drain cannot prove quiescence, capture status and diagnostics and terminate the process through the supervisor without an unsafe destructor pass. A heartbeat or ACK timeout does not prove kernel quiescence.
 
 **Ticket operations in M6.05.** Inspect effective all/affected mode, policy generation, key epoch, affected scope count, reason for invalidation and per-worker acknowledgement. Use bounded counters for attempted, rejected, pending and completed invalidations, failures by reason, and compatible/rejected resumption. Publish identity details only through authenticated status and events. Legacy omission uses all. After qualification, select affected explicitly on new deployments and verify route-only resumption, same-path replacement and independent key rotation on multiple workers. Global/selective administrative revocation uses the same acknowledgement boundary. Established sessions drain separately. [Migration contract](CONFIG_AND_RELOAD.md#ticket-invalidation-and-migration)
+
+## Approved deployment profile
+
+The sole deployment target approved on 2026-12-01 is the physical host `darkpc` running CachyOS (rolling) on Linux `7.3.6-3-cachyos`, build `#1 SMP PREEMPT_DYNAMIC Fri, 27 Nov 2026 07:43:35 +0000`. Additional deployment targets require explicit approval. The Linux 6.1 minimum support contract and the capability-based fallback remain in force.
+
+| Component | Observed configuration |
+| --- | --- |
+| CPU and architecture | AMD Ryzen 5 5600X, x86_64, one socket, six physical cores, two threads per core, logical CPUs 0–11 online |
+| RAM and NUMA | `/proc/meminfo` MemTotal 32,781,492 KiB (about 31.3 GiB usable). One NUMA node, node 0, with CPUs 0–11. The inspected process could use all 12 CPUs and node 0. |
+| C++ toolchain | GCC 16.2.1 20261122, package `16.2.1+r501+g4c5507b1d4e9-1` |
+| io_uring userspace | liburing 2.15, package `2.15-1.1` |
+| TCP TLS backend | OpenSSL 4.1.0, package `4.1.0-1`. The current OpenSSL CLI reports the default provider active. M5.13 records the provider loaded by the pinned deployment build. |
+
+A host probe opened a ring with `SINGLE_ISSUER` plus `DEFER_TASKRUN` and with the fallback `SINGLE_ISSUER` mode. Both reported feature mask `0x3ffff`, including required `NODROP` and `EXT_ARG`, plus `SUBMIT_STABLE` and `FAST_POLL`. The archived M5.03 suite exercised provided-buffer registration, multishot receive and SEND_ZC. The inspected process had `kernel.io_uring_disabled=0`, `kernel.io_uring_group=-1`, no seccomp filter, `NoNewPrivs=0` and a soft memlock limit of 8,192 KiB. Service-specific limits belong in the M5.13 run record. [M5.03 evidence](../TODO.md#m5-03)
 
 ## TLS diagnostics and deployment qualification
 

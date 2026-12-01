@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cstring>
+#include <utility>
 
 namespace Coring5 {
 namespace {
@@ -153,12 +154,9 @@ void ProxyResponder::start(IoContext &ctx, ConnCore &core, Exchange &ex,
 
 void ProxyResponder::dial(IoContext &ctx, ConnCore &core, Exchange &ex,
                           BackendRef first) {
-  auto budget = std::chrono::ceil<Millis>(retry_deadline_ - ctx.now);
-  dialing_ = dialer_.start(ctx, core, *ctx.upstreams, proxy_.upstream(), 1,
-                           budget, first) == DialStatus::Pending;
-  if (!dialing_) {
-    fail(ctx, core, ex, dialer_.failure());
-  }
+  finish_dial(ctx, core, &ex,
+              dialer_.start(ctx, core, *ctx.upstreams, proxy_.upstream(), 1,
+                            retry_deadline_, first));
 }
 
 void ProxyResponder::fail(IoContext &ctx, ConnCore &core, Exchange &ex,
@@ -170,7 +168,8 @@ void ProxyResponder::fail(IoContext &ctx, ConnCore &core, Exchange &ex,
     core.close(ctx, why);
     return;
   }
-  const bool retry = !wrote_ && !pending() && ctx.now < retry_deadline_ &&
+  const bool retry = !dial_timed_out() && !wrote_ && !pending() &&
+                     ctx.now < retry_deadline_ &&
                      core.state() == ConnCore::State::Active;
   if (proxy_.on_failure(ex, why,
                         retry ? ProxyRetry::IfUnsent : ProxyRetry::Disallow)) {
@@ -181,7 +180,7 @@ void ProxyResponder::fail(IoContext &ctx, ConnCore &core, Exchange &ex,
     return;
   }
   finished_ = true;
-  if (pending() && core.has_peer()) {
+  if (!dial_timed_out() && pending() && core.has_peer()) {
     (void)::shutdown(core.peer_fd(), SHUT_RDWR);
   }
 }
@@ -434,7 +433,10 @@ void ProxyResponder::receive(IoContext &ctx, ConnCore &core, Exchange &ex) {
 }
 
 void ProxyResponder::pump(IoContext &ctx, ConnCore &core, Exchange &ex) {
-  if (!finished_ && !dialing_) {
+  if (std::exchange(fresh_peer_, false) && ctx.now >= retry_deadline_) {
+    begin_dial_timeout(ctx, core, &ex);
+  }
+  if (!finished_ && !dial_pending()) {
     upload(ctx, core, ex);
     if (!finished_ && !core.closing()) {
       receive(ctx, core, ex);
@@ -445,7 +447,7 @@ void ProxyResponder::pump(IoContext &ctx, ConnCore &core, Exchange &ex) {
           limits_.idle_timeout);
     }
   }
-  if (finished_) {
+  if (finished_ && !dial_timed_out()) {
     read_timer_.cancel();
     write_timer_.cancel();
   }
@@ -462,23 +464,93 @@ void ProxyResponder::pump(IoContext &ctx, ConnCore &core, Exchange &ex) {
   }
 }
 
-void ProxyResponder::complete(IoContext &ctx, ConnCore &core, Exchange &ex,
-                              const Cqe &cqe) {
-  if (dialing_) {
-    const auto state = dialer_.on_cqe(ctx, core, cqe);
-    if (state == DialStatus::Pending) {
-      return;
-    }
-    dialing_ = false;
-    if (state == DialStatus::Failed) {
-      fail(ctx, core, ex, dialer_.failure());
-    } else {
-      auto connected = dialer_.take(core);
-      backend_ = std::move(connected.lease);
-      core.set_peer(std::move(connected.fd));
-    }
+void ProxyResponder::schedule_dial_retry(IoContext &ctx, ConnCore &core) {
+  if (!read_timer_.scheduled()) {
+    arm(ctx, core, read_timer_, DeadlineKind::UpstreamConnect,
+        std::chrono::ceil<Millis>(ctx.timers.tick()));
+  }
+}
+
+void ProxyResponder::cancel_expired_connect(IoContext &ctx, ConnCore &core) {
+  if (!dialer_.connect_pending() || dial_cancel_pending_ ||
+      read_timer_.scheduled()) {
     return;
   }
+  dial_cancel_pending_ = core.counted(ctx.ring.cancel_tag(
+      core.tag(OpKind::Connect), core.tag(OpKind::Cancel, kAuxDialCancel)));
+  if (!dial_cancel_pending_) {
+    schedule_dial_retry(ctx, core);
+  }
+}
+
+void ProxyResponder::on_connect_deadline(IoContext &ctx, ConnCore &core,
+                                         Exchange *ex) {
+  if (dialer_.expire(ctx)) {
+    finish_dial(ctx, core, ex, dialer_.status());
+  }
+}
+
+void ProxyResponder::begin_dial_timeout(IoContext &ctx, ConnCore &core,
+                                        Exchange *ex) {
+  dial_timeout_ = DialTimeout::New;
+  if (ex && !ex->ingress_detached()) {
+    fail(ctx, core, *ex, Errc::Timeout);
+  } else {
+    finished_ = true;
+  }
+}
+
+bool ProxyResponder::take_dial_timeout() noexcept {
+  if (dial_timeout_ != DialTimeout::New) {
+    return false;
+  }
+  dial_timeout_ = DialTimeout::Delivering;
+  return true;
+}
+
+void ProxyResponder::complete_dial(IoContext &ctx, ConnCore &core, Exchange *ex,
+                                   const Cqe &cqe) {
+  if (cqe.tag.kind() == OpKind::Cancel) {
+    dial_cancel_pending_ = false;
+    if (cqe.res < 0 && dialer_.connect_pending()) {
+      schedule_dial_retry(ctx, core);
+    }
+  } else {
+    const auto state = dialer_.on_cqe(ctx, core, cqe);
+    if (!dial_timed_out()) {
+      finish_dial(ctx, core, ex, state);
+    }
+  }
+  if (dial_timed_out() && !dial_pending()) {
+    core.reset_peer();
+  }
+}
+
+void ProxyResponder::finish_dial(IoContext &ctx, ConnCore &core, Exchange *ex,
+                                 DialStatus state) {
+  if (state == DialStatus::Pending || core.closing()) {
+    return;
+  }
+  if (state == DialStatus::Failed && dialer_.failure() == Errc::Timeout) {
+    begin_dial_timeout(ctx, core, ex);
+    return;
+  }
+  if (!ex || ex->ingress_detached()) {
+    finished_ = true;
+    return;
+  }
+  if (state == DialStatus::Failed) {
+    fail(ctx, core, *ex, dialer_.failure());
+  } else {
+    auto connected = dialer_.take(core);
+    backend_ = std::move(connected.lease);
+    core.set_peer(std::move(connected.fd));
+    fresh_peer_ = true;
+  }
+}
+
+void ProxyResponder::complete(IoContext &ctx, ConnCore &core, Exchange &ex,
+                              const Cqe &cqe) {
   if (cqe.tag.kind() == OpKind::Send) {
     write_timer_.cancel();
     sending_ = false;

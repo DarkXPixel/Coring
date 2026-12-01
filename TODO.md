@@ -81,15 +81,269 @@ The upstream dialer creates a nonblocking socket for each new dial. Plaintext id
 
 ## Active development backlog
 
-Each unchecked entry has a single acceptance owner. Dependencies below are closure gates. Independent research, profiling and design may overlap. M5.03 starts runtime implementation. Every entry is open, and a skipped mandatory check remains a qualification blocker. Evidence classes and artifact requirements are defined in [Testing](docs/TESTING.md#qualification-evidence) and [Performance](docs/PERFORMANCE.md).
+Each unchecked entry has a single acceptance owner. Dependencies below are closure gates. Independent research, profiling and design may overlap. M5.03 is the first runtime implementation task. A skipped mandatory check remains a qualification blocker. Evidence classes and artifact requirements are defined in [Testing](docs/TESTING.md#qualification-evidence) and [Performance](docs/PERFORMANCE.md).
 
 ### M5-A — Runtime safety and correctness
 
-- [ ] **M5.03 — Protect outstanding I/O during forced shutdown.** <a id="m5-03"></a>
+- [x] **M5.03 — Protect outstanding I/O during forced shutdown.** <a id="m5-03"></a>
   - **Depends on** No prior task.
   - **Blocker or constraint** First implementation change. Outstanding targets can outlive the hard-stop grace.
   - **Evidence** FakeRing, Real ring, Shutdown, Fault, Sanitizers.
   - **Definition of Done** For every ring operation demonstrate the ownership and terminal-event rules in the I/O table. Force cancel races and failures, SQ saturation, CQ backlog, late and multiple completions, fd reuse, active relay and TLS shutdown. Prove zero outstanding owned operations at quiescence, one release per resource and safe destructor order on both rings. Include ASan and UBSan.
+  - **Status, 2026-12-01** Complete. Final independent technical acceptance found no new correctness defects. The archived real-ring runs on the [approved physical CachyOS host](docs/OPERATIONS.md#approved-deployment-profile) and the historical Debian Linux 6.1.176 KVM runs satisfy the deployment and minimum-kernel portions of the [testing requirements](docs/TESTING.md#qualification-evidence) and [ownership risk gate](docs/ROADMAP.md#5-risks). M5 remains open. [M5.13](#m5-13) retains integrated deployment qualification of both TLS hops. M5.04 is the next implementation task.
+  - **Ownership evidence** The [I/O matrix](docs/INVARIANTS.md#io-ownership-and-quiescence) and [shutdown policy](docs/OPERATIONS.md#shutdown-escalation) define ordinary quiescence and emergency process exit. The source and results below retain the original candidate history and the targeted remediation evidence.
+
+<details>
+<summary>M5.03 implementation and local verification evidence</summary>
+
+Base revision `cd7f7220aab5f8a5123ec0097e3bf7ab70a57c98`. The tested source patch digest is SHA-256 `2ee39e08b6b0a005e2113b9595d63159b5f52d7fee164b934bce9df9d89ddbc0` from `git diff --binary -- include src tests`. Local x86-64 Linux `7.3.3-1-cachyos`, GCC `16.2.1`, CMake `4.4.5`, liburing `2.15`, OpenSSL `4.1.0`. The environment supports real single-issuer rings and deferred task work. The local real-ring suite exercised provided buffers and SEND_ZC with zero skips.
+
+| Run | Passed | Failed | Skipped | Exit |
+| --- | ---: | ---: | ---: | ---: |
+| Original revision with test-only FakeRing hard-stop probe | 0 | 1, expected | 0 | 8 |
+| Debug with warnings as errors, M5.03 focused | 11 | 0 | 0 | 0 |
+| Debug unit | 472 | 0 | 0 | 0 |
+| Debug real ring | 35 | 0 | 0 | 0 |
+| ASan and UBSan, M5.03 focused | 11 | 0 | 0 | 0 |
+| ASan and UBSan, unit | 472 | 0 | 0 | 0 |
+| ASan and UBSan, real ring | 35 | 0 | 0 | 0 |
+| TSan, startup rollback | 1 | 0 | 0 | 0 |
+| Layering, 117 files | 117 | 0 | 0 | 0 |
+| Git diff whitespace | 1 | 0 | 0 | 0 |
+
+Focused results are included in the unit and real-ring totals. The initial implementation build failed because a FakeRing call omitted the connect tag. The corrected build passed. Debug and combined sanitizer builds used `CORING5_WERROR=ON` and `CMAKE_COMPILE_WARNING_AS_ERROR=ON`. ASan and UBSan were linked and used halt-on-error UBSan settings. No sanitizer diagnostics were reported by the selected runs.
+
+| Executable or loaded library | ELF build ID |
+| --- | --- |
+| Debug coringd | `dc876ad77752f3fcda49c98a6d9dc22fcdb7672f` |
+| ASan and UBSan coringd | `ac0885a92f55ed98977300486b0a9044b84fc465` |
+| liburing | `a19c63542e24807c4d3223ac2c81899ee9ac4c9d` |
+| libssl | `54cec09d68e60c16f4977527b25b3b7fdcf1d301` |
+| libcrypto | `af70e52e88e4415d16a13eabeb62593d4fcc3ce7` |
+
+Original regression replay used a scratch `git archive` of the base revision. In the original `WorkerRingTest` fixture, post `Shutdown{Millis{0}}` with its HTTP/1 send outstanding. Deliver the mailbox CQE and run one iteration. Withhold the send CQE, set `ctx_->now = drain_deadline_ + Millis{5001}` and call `check_shutdown_progress()` through the fixture. The connection fd is still open and `conns_live == 1`. The assertion `EXPECT_FALSE(worker->done_)` fails with actual `true`. This run demonstrates the missing lifetime guarantee without submitting unsafe real I/O. The earliest real forced-shutdown observation comes from the source patch above. The original revision has no safe paired forced-shutdown performance sample.
+
+Commands from the repository root, with output captured using the [guide's run_log wrapper](CORING5_GUIDE.md#build-and-test-under-tmp):
+
+```bash
+out=$(mktemp -d /tmp/coring5-m503.XXXXXX)
+export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
+for mode in debug asan; do
+  cmake --preset "coring5-$mode" -B "$out/$mode" -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+  cmake --build "$out/$mode" --parallel 4
+  ctest --test-dir "$out/$mode" -R '^M503' --no-tests=error --output-on-failure --timeout 30 --parallel 4
+  ctest --test-dir "$out/$mode" -L '^unit$' --no-tests=error --output-on-failure --timeout 30 --parallel 4
+  ctest --test-dir "$out/$mode" -L '^uring$' --no-tests=error --output-on-failure --timeout 30 --parallel 4
+done
+cmake --preset coring5-tsan -B "$out/tsan" -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+cmake --build "$out/tsan" --parallel 4 --target coring5_it_echo
+ctest --test-dir "$out/tsan" -R '^M503Startup' --no-tests=error --output-on-failure --timeout 30 --parallel 4
+python3 tools/check_layering.py
+git diff --check
+```
+
+The run logs and CTest XML were captured under `/tmp/coring5-m503.7nHEW9/`. The current host did not provide a runnable Linux 6.1.x test environment. The deployment profile remains open. Kernel allocation failures resulting in lost CQEs and the defensive linked-pair NOP path have source-level ownership guards. The local tests exercise delayed CQEs and CQ backlog without inducing kernel memory failure. No throughput or latency comparison was made.
+
+</details>
+
+<details>
+<summary>M5.03 independent review remediation and verification evidence</summary>
+
+Reviewed base `cd7f7220aab5f8a5123ec0097e3bf7ab70a57c98`. The initial working-tree source/test patch reproduced the review SHA-256 `2ee39e08b6b0a005e2113b9595d63159b5f52d7fee164b934bce9df9d89ddbc0`. The remediated source/test SHA-256 is `0ccde4fdb3ce6cc8c54618a1bb4aec7815812aed18e2e6dd9decd91e9837c75c`, including both new headers using the command below. Both independent directories under `/tmp/coring-independent.*` and `/tmp/coring-independent-debug.*` were absent. No unrelated worktree changes were overwritten.
+
+| Run | Passed | Failed | Skipped | Exit |
+| --- | ---: | ---: | ---: | ---: |
+| Targeted M5.03, WorkerRing, TLS, AdapterIo and HTTP/1 lifecycle | 63 | 0 | 0 | 0 |
+| Development host Debug, Werror | 522 | 0 | 0 | 0 |
+| Development host Release, Werror | 522 | 0 | 0 | 0 |
+| Development host ASan+UBSan, Werror | 522 | 0 | 0 | 0 |
+| Debian 6.1.176 KVM Release, real ring | 38 | 0 | 0 | 0 |
+| Debian 6.1.176 KVM ASan+UBSan, real ring | 38 | 0 | 0 | 0 |
+| Capacity regression with post-batch reclaim removed | 0 | 1 expected | 0 | 8 |
+| Layering and whitespace checks | 2 | 0 | 0 | 0 |
+
+Each complete host run includes 484 unit and 38 real-ring cases. The host ran x86-64 Linux `7.3.6-3-cachyos`, GCC `16.2.1 20261122`, CMake `4.5.1`, glibc `2.44`, liburing `2.15` and OpenSSL `4.1.0`. The previous VM artifacts were absent. The replacement scratch guest booted the Debian `linux-image-6.1.0-50-amd64-unsigned_6.1.176-1_amd64.deb` kernel from the Debian archive, SHA-256 `439422e41d2dbb840b60b81e3bf5e5955bfa56b7a8c268aec83c9ff882d421e6`. QEMU `7.2.22` ran with KVM, host CPU, four vCPUs and 4 GiB RAM. A BusyBox initramfs used the exact tested Release and ASan+UBSan host binaries and their host shared libraries. The guest and host ran the same 38 CTest `uring` filters with a 30-second limit per test. The host kernel and host packages were unchanged.
+Final `coringd` ELF build IDs are `95eb2e50ab37e9c15dfbe882f4bc36269b0ad30e` (Debug), `d5d862b91c23237130752c8c1041aecd55877d47` (Release), and `0b5d549e451fb9df248cc63f0f0512f2b5e7fb7d` (ASan+UBSan).
+
+- **Capacity regression.** `M503Listener.FullPoolReplacesListenerWithNoOutstandingOperations` reconstructs the review scenario with 1,024 occupied slots, one unarmed removal and one addition. On the scratch mutation, removing only `reap_listeners()` immediately before the additions made `ack->failures()` equal 1 and left the replacement handle invalid. The fixed test verifies slot-index reuse with an advanced generation and closes the accepted fd from a stale generation without releasing the replacement socket.
+- **Ownership negative controls.** `IndependentOracleDetectsMissingOwnershipPin` deliberately clears the tick pin in an isolated process. The worker's predicate reaches done while the fake's independent ledger identifies the outstanding tick. The wrong-BID, duplicate-return and extra SEND_ZC notification probes detect their corresponding invalid transitions. No negative control relies on an unrelated crash or timeout.
+- **Recovery.** A withheld CQE reaches the real five-second monotonic deadline and exits 70. The simulated blocked recovery iteration and full blocking stderr take SIGKILL from an armed kernel timer. Fatal enter, dispatch exception, lost-completion and persistent unregister probes check the expected predicate and exit status. The unregister probe observes EIO in the diagnostic. The real daemon SIGTERM and admin cases exit 0 with inherited full stderr.
+- **Terminal and destruction evidence.** The FakeRing worker seam verifies submitted identities, owner pins, descriptor lifetime and unregister → ring → slab order. It scripts an enter that consumes the connect SQE and leaves the linked timeout in the SQ. The real worker tests exercise normal linked dialing, late cancellation, active TLS/HTTP/1/relay shutdown and fd closure. The raw TCP fixture observes data and terminal events independently, including a positive SEND_ZC result followed by a notification and a reserved-field prep rejection with a terminal result without notification. An invalid fd and an unsupported ZC flag both returned a result with `F_MORE` on the development kernel during fixture development. The final fixture uses the reserved-field rejection described by the [Linux 6.1 prep implementation](https://github.com/torvalds/linux/blob/v6.1/io_uring/net.c#L871-L889) and the [SEND_ZC completion contract](https://man7.org/linux/man-pages/man3/io_uring_prep_send_zc.3.html). The raw TCP case handles short sends and deliberately stages fragmented reception. No real positive short send was forced.
+- **Coverage limits.** Kernel CQE-loss injection, permanent real buffer-unregister failure, defensive NOP creation and a real short enter inside a linked pair were not induced. The controlled state-machine tests and the ring contracts are the available ownership evidence for these cases. Raw SEND_ZC and multishot provided receive have no production worker caller. M5.04 retains transactional publication. Independent acceptance and the deployment profile remain open. M5.03 has no benchmark dependency.
+- **Verification iterations.** The initial local test builds exposed fixture API and warning errors. A destructor observer initially accessed the reset owning pointer and crashed in targeted Debug and the first complete Debug/Release runs. It now captures the still-live buffer object directly. The failing iterations and the expected capacity mutation are separate from the final passing results.
+
+The remediation changed the following paths relative to the reviewed diff.
+
+- `TODO.md`, `docs/ARCHITECTURE.md`, `docs/INVARIANTS.md`, `docs/OPERATIONS.md`, `docs/TESTING.md`
+- `include/coring5/io/BufferRing.hpp`, `CancelQueue.hpp`, `ConnCore.hpp`, `ConnPool.hpp`, `FailStop.hpp`, `FakeRing.hpp`, `IoContext.hpp`, `Ring.hpp`, and `include/coring5/runtime/Worker.hpp`
+- `src/coring5/apps/coringd/main.cpp`, `src/coring5/io/BufferRing.cpp`, `ConnCore.cpp`, `Ring.cpp`, `src/coring5/runtime/Daemon.cpp`, `Worker.cpp`, `WorkerGroup.cpp`
+- `tests/coring5/CMakeLists.txt`, `tests/coring5/integration/echo_test.cpp`, `tests/coring5/unit/http1_conn_harness.hpp`, `tests/coring5/unit/worker_fake_test.cpp`
+
+Exact host command forms, with stdout and stderr captured per command using the guide's wrapper. The scratch directory is `/tmp/coring5-remediation.AFF0zS`. It contains the archive patch, JUnit reports, guest run lists and serial logs.
+
+```bash
+out=/tmp/coring5-remediation.AFF0zS
+export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
+for mode in debug release asan; do
+  cmake --preset "coring5-$mode" -B "$out/$mode" -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+  cmake --build "$out/$mode" --parallel 3
+  ctest --test-dir "$out/$mode" --no-tests=error --output-on-failure --timeout 30 --parallel 4 --output-junit "$out/$mode.xml"
+done
+ctest --test-dir "$out/debug" -R '^(M503|WorkerRingTest|WorkerTlsRingTest|AdapterIo|Http1ConnFake)' --no-tests=error --output-on-failure --timeout 30 --parallel 4 --output-junit "$out/focused-final.xml"
+ctest --test-dir "$out/mutation" -R '^M503Listener.FullPoolReplacesListenerWithNoOutstandingOperations$' --no-tests=error --output-on-failure --timeout 30
+python3 tools/check_layering.py
+git diff --check
+
+{
+  git diff --binary -- include src tests
+  for header in include/coring5/io/CancelQueue.hpp include/coring5/io/FailStop.hpp; do
+    git diff --no-index --binary /dev/null "$header" || test "$?" -eq 1
+  done
+} | sha256sum
+```
+
+Guest command forms. The initramfs maps the CTest commands to guest paths, runs each invocation with BusyBox `timeout -s KILL 30` and records each exit status and skip. The launcher container derives from `debian:bookworm-slim` with `qemu-system-x86` installed in the container only.
+
+```bash
+for mode in release asan; do
+  ctest --test-dir "$out/$mode" -L '^uring$' --show-only=json-v1 >"$out/guest-$mode.json"
+  timeout 240s docker run --rm --device /dev/kvm -v "$out/vm:/work:ro" coring-m503-qemu:bookworm \
+    qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 4096 -display none -serial stdio -no-reboot \
+    -kernel /work/vmlinuz -initrd "/work/guest-$mode.cpio.gz" -append 'console=ttyS0 quiet panic=-1'
+done
+```
+
+</details>
+
+<details>
+<summary>M5.03 final targeted remediation and durable verification</summary>
+
+Base HEAD `cd7f7220aab5f8a5123ec0097e3bf7ab70a57c98`. Prior reviewed source diff SHA-256 `0ccde4fdb3ce6cc8c54618a1bb4aec7815812aed18e2e6dd9decd91e9837c75c`. Final source/test diff SHA-256 `78936dcb3f7ccfc0d26fcb79ef55bb7a463e586a7c7da8c1f93b2c6b824ed12a`, including the two untracked headers in the same order as the earlier record.
+
+The durable directory is `/home/dark/.local/state/coring5/m503-final-20261130.eyCwtR`. It contains the source patch, compressed JUnit XML, case-level KVM results, tool and ELF identities, exact commands and launch scripts, and the negative control. `SHA256SUMS` SHA-256 is `5b96fe35e915dd69ecf2e4b037fa14942ec6d867ffc9b3561bdfafebec134c92`. `summary.json` SHA-256 is `554541654cc889a8cdc211f6fff8f3a8c37945352f56b9a1c525ff499cdd4e87`. The previous ephemeral logs were unavailable. The directory contains no VM images, build trees or binaries.
+
+| Verification | Passed | Failed | Skipped | Exit |
+| --- | ---: | ---: | ---: | ---: |
+| Focused Debug/Werror | 59 | 0 | 0 | 0 |
+| Complete Debug/Werror | 533 | 0 | 0 | 0 |
+| Complete Release/Werror | 533 | 0 | 0 | 0 |
+| Complete ASan+UBSan/Werror | 533 | 0 | 0 | 0 |
+| Debian Linux 6.1.176 KVM Release, CTest uring selection | 45 | 0 | 0 | 0 |
+| Debian Linux 6.1.176 KVM ASan+UBSan, CTest uring selection | 45 | 0 | 0 | 0 |
+| Orphan timeout negative control | 0 | 1 expected | 0 | 1 |
+| Timer API limit and injected failure probe, UBSan | 3 child outcomes | 0 | 0 | 0 |
+| Layering and whitespace | 2 | 0 | 0 | 0 |
+
+Each complete host run covers 488 unit cases and 45 in the CTest uring selection. Two cases in the uring selection exercise deadline arithmetic and the POSIX timer and run without a ring. The other 43 use real io_uring. The host ran Linux `7.3.6-3-cachyos` x86-64, GCC `16.2.1 20261122`, CMake `4.5.1`, glibc `2.44`, liburing `2.15` and OpenSSL `4.1.0`. The guest reused the QEMU 7.2.22 KVM procedure with the Debian `6.1.176-1` kernel package and matching host binaries and shared libraries. The kernel package digest is `439422e41d2dbb840b60b81e3bf5e5955bfa56b7a8c268aec83c9ff882d421e6`. Final host and guest sanitizer runs had no ASan or UBSan diagnostics. The initial focused run had two incorrect fake cancellation assertions, recorded separately in `focused-first.xml.gz`. The final fixtures assert ownership through all cancel and target CQEs.
+
+- **Dial deadline.** The raw linked API remains available. Serving dials use absolute kernel timeouts for attempt slices and an independent TimerWheel node for the full connect budget. Unexpected timeout setup errors take the bounded cancellation path. The loop samples monotonic time before CQ dispatch and rejects successes observed at or after their slice. The wheel rounds expiry up to a tick and initiates cancellation while the worker progresses. Both linked requests and any cancels retain their pins through terminal CQEs. FakeRing generates orphan EINVAL independently of the ownership oracle. The real-ring regression observes both the intact pair and a controlled split by submitting a valid prefix. The mutation discards the orphan error and records erroneous connect success. The test detects that behavior with exit 1. No random kernel allocation failure was induced.
+- **Startup.** The daemon and standalone group arm the existing monotonic watchdog before startup can block. A shared startup status wakes the barrier owner on any initialization failure. Successful workers drain before rollback joins. The blocked-initializer child also blocks stderr, verifies rollback of another worker via an fd marker and terminates by SIGKILL. Separate children verify ordinary init failure, injected launch failure and watchdog deletion after successful startup. Expiry is the fatal signal boundary even if deletion subsequently races with signal delivery.
+- **Arithmetic and observers.** Public drain arguments clamp to the valid TOML range before grace addition. The time point conversion saturates at the clock maximum. Nonpositive watchdog arms use 1 ms. The UBSan syscall wrapper probe verifies the maximum converted value and injected create and arm failure exits. Fixture teardown detaches observers before cleanup, including after the injected exception.
+- **Cost and scope.** The dialer adds one intrusive timer, an absolute slice timestamp and timeout result checks. On this host, `sizeof(L4Conn)` and `sizeof(Http1Conn)` each rose by 40 bytes. Timer scheduling and cancellation occur per attempted dial without new serving-path allocation or synchronization. The startup condition variable is a cold-path mechanism. Deployment profiling and subsequent milestones remain outside this task.
+
+Files changed by this follow-up are `TODO.md`, `docs/{INVARIANTS,OPERATIONS,TESTING}.md`, `include/coring5/io/{FailStop,FakeRing,Ring}.hpp`, `include/coring5/net/UpstreamDialer.hpp`, `include/coring5/proto/http1conn/Responders.hpp`, `include/coring5/runtime/WorkerGroup.hpp`, `src/coring5/io/Ring.cpp`, `src/coring5/net/UpstreamDialer.cpp`, `src/coring5/proto/http1conn/{Http1Conn,ProxyResponder}.cpp`, `src/coring5/proto/l4/L4Conn.cpp`, `src/coring5/runtime/{Daemon,Worker,WorkerGroup}.cpp`, `tests/coring5/integration/echo_test.cpp` and `tests/coring5/unit/worker_fake_test.cpp`.
+
+</details>
+
+<details>
+<summary>M5.03 HTTP/1 deadline regression fixes and durable verification</summary>
+
+Base HEAD `cd7f7220aab5f8a5123ec0097e3bf7ab70a57c98`. Reviewed source/test diff SHA-256 `78936dcb3f7ccfc0d26fcb79ef55bb7a463e586a7c7da8c1f93b2c6b824ed12a`. New source/test diff SHA-256 `bbbec28ded2d4c0bf4d43d6931fd41ba33570c1befc4444d00d57b7bedf5e84c`, using `git diff --binary -- include src tests` followed by the two untracked headers in the recorded order.
+
+Evidence directory `/home/dark/.local/state/coring5/m503-http-deadline-20261130.Ye5Tq3` contains exact commands, compressed JUnit XML, guest case results and exit status, the source diff and both negative-control reproducers. SHA-256 for `summary.json` is `4aca5c227f14a2ebc6e6ffee3662ae252b2852a970a52f79f4eaf2511b0f81f7` and SHA-256 for `SHA256SUMS` is `9e305bf7cb6dcf8fa8ffa5b0fe50644ae7d93a941ebf360ca2fc46201c75ea04`. Previous durable evidence is preserved.
+
+| Verification | Passed | Failed | Skipped | Exit |
+| --- | ---: | ---: | ---: | ---: |
+| Focused proxy, dial, timer, L4 and ownership checks, Debug/Werror | 69 | 0 | 0 | 0 |
+| Full Debug/Werror | 545 | 0 | 0 | 0 |
+| Full Release/Werror | 545 | 0 | 0 | 0 |
+| Full ASan+UBSan/Werror | 545 | 0 | 0 | 0 |
+| Debian Linux 6.1.176 KVM Release, CTest uring selection | 45 | 0 | 0 | 0 |
+| Debian Linux 6.1.176 KVM ASan+UBSan, CTest uring selection | 45 | 0 | 0 | 0 |
+| Retained pre-fix review binary, HTTP/1 probes | 1 | 2 expected | 0 | 1 |
+
+Each full host suite includes 500 unit cases and 45 cases in the uring selection. Forty-three of those use real io_uring. Two cover watchdog and deadline arithmetic. The host ran x86-64 Linux `7.3.6-3-cachyos`, GCC `16.2.1 20261122`, CMake `4.5.1`, glibc `2.44`, liburing `2.15` and OpenSSL `4.1.0`. The KVM runs reused the established QEMU 7.2.22 procedure and Debian kernel package SHA-256 `439422e41d2dbb840b60b81e3bf5e5955bfa56b7a8c268aec83c9ff882d421e6`. The guest used the tested host binaries and libraries. ASan+UBSan runs emitted no sanitizer diagnostics. Layering checked 119 files without violations and `git diff --check` passed.
+
+The HTTP/1 request stores one absolute deadline and passes it unchanged through retries. The dialer retains the earlier applicable attempt boundary and discards late connect completions using the worker's monotonic sample. The first application I/O on a newly dialed peer checks the same deadline. A TimerWheel wake can lag the logical deadline by scheduling and worker progress.
+
+The wheel-driven HTTP/1 timeout publishes the E7 response once for eligible ingress. A dedicated counted, tag-targeted cancel and the original CQE pins govern peer reclamation. The responder drains the session after the response so peer cleanup cannot be bypassed by pipelining. Under SQ pressure it retries the pending output within the normal write deadline and gives the response priority over retrying the peer cancel. The tests cover exact deadline edges, multiple attempt slices, target and cancel orderings, failed cancel, late successful CONNECT, SQ saturation, a complete 504 before peer cleanup and ingress disconnect. These orderings are deterministic FakeRing tests. The full TLS suites ran without a dedicated forced TLS 504 SQ-saturation case.
+
+The dialer adds a pending-Connect flag. HTTP/1 adds timeout/cancel and first-send state plus branches and timer retries on the timeout path. On this host `sizeof(L4Conn)` rose from 512 to 520 bytes and `sizeof(Http1Conn)` from 9824 to 9840. No new serving-path allocation or cross-worker synchronization was added.
+
+Follow-up paths are `TODO.md`, `include/coring5/io/{FakeRing,OpTag,Ring}.hpp`, `include/coring5/net/UpstreamDialer.hpp`, `include/coring5/proto/http1conn/Responders.hpp`, `src/coring5/io/ConnCore.cpp`, `src/coring5/net/UpstreamDialer.cpp`, `src/coring5/proto/http1conn/{Http1Conn,ProxyResponder}.cpp` and `tests/coring5/unit/http1_adapters_test.cpp`. M5.03 remains open pending targeted acceptance.
+
+</details>
+
+<details>
+<summary>M5.03 unified HTTP/1 dial outcome and verification, 2026-12-01</summary>
+
+Base HEAD `cd7f7220aab5f8a5123ec0097e3bf7ab70a57c98`. Previous candidate source/test SHA-256 `bbbec28ded2d4c0bf4d43d6931fd41ba33570c1befc4444d00d57b7bedf5e84c`. New candidate source/test SHA-256 `39f7705857bd46f0e7b2b247302e89d0aa28afed2411ff5decbd7b6541f1afa1` uses the same source scope and untracked header order.
+
+The dialer retires a target CQE before checking the unchanged absolute deadline. An unresolved dial expires at `now >= deadline` before an orphan linked-timeout result can establish an internal failure. An orphan before the deadline still fails closed. A confirmed kernel timeout on the final attempt can publish an outcome before CONNECT retires. L4 retains its separate attempt slices and reusable budget. Cancellation CQEs retire their own pins and leave the logical outcome intact.
+
+All HTTP/1 connect timeout origins enter the same E7 response path. Eligible ingress can finish its one 504 while upstream pins remain. HTTP/1 drains the session to prevent responder reuse through pipelining. Plaintext and TLS prioritize response submission and share the existing wheel node for bounded SQ retry and tagged upstream cancellation. SQ retries leave the normal write deadline intact. Tests check actual wire status, no late application I/O, pin and fd ownership until terminal CQEs, and final reclamation. The measured sizes remain 520 bytes for L4Conn and 9840 bytes for Http1Conn. The change adds no allocation or cross-worker synchronization.
+
+| Verification | Passed | Failed | Skipped | Exit |
+|---|---:|---:|---:|---:|
+| Focused Debug/Werror | 78 | 0 | 0 | 0 |
+| Independent plaintext order probes on the new candidate | 4 | 0 | 0 | 0 |
+| Independent encrypted TLS probes with full SQ, CQE-first and wheel-first | 2 | 0 | 0 | 0 |
+| Full Debug/Werror | 553 | 0 | 0 | 0 |
+| Full Release/Werror | 553 | 0 | 0 | 0 |
+| Full ASan+UBSan/Werror | 553 | 0 | 0 | 0 |
+| Debian Linux 6.1.176 KVM Release, uring selection | 45 | 0 | 0 | 0 |
+| Debian Linux 6.1.176 KVM ASan+UBSan, uring selection | 45 | 0 | 0 | 0 |
+| Prior candidate, independent plaintext order negative controls | 2 | 2 expected | 0 | 1 |
+
+Each full host and KVM selection includes 43 real io_uring tests. Two additional KVM cases cover deadline arithmetic and watchdog escalation without io_uring. Host and guest binaries matched byte-for-byte, and sanitizer diagnostics were absent. Layering checked 119 files without violations and `git diff --check` passed. The forced SQ and completion order matrix, including the TLS endpoint, uses controlled FakeRing scheduling. The TLS probe uses encrypted requests and responses with a real OpenSSL peer. TimerWheel progress remains subject to worker scheduling.
+
+Evidence directory `/home/dark/.local/state/coring5/m503-unified-timeout-20261201.TGBgrv` contains the matrix, self-review, commands, compressed JUnit, guest selection and serial logs, exact sources and results for the probes, the source diff and binary identities. SHA-256 for `summary.json` is `8b47d747fbf1b216e41af26939575dbd6fa1d83a178ed33d8b76054f67526527`. SHA-256 for `SHA256SUMS` is `4cf9e764a799c084db947a316d1e36100a49db10802b2af89b9318b2d770c5e8`. Prior evidence and unrelated worktree changes are preserved. M5.03 and M5 remain open.
+
+</details>
+
+<details>
+<summary>M5.03 TLS hard-close progress under SQ saturation, 2026-12-01</summary>
+
+Source/test SHA-256 `00fc2fb727d9e5227f5b728f48f8a92c841935ad38b05acae696e729c1ee5f7a`, using the preceding candidate's diff scope. The previous candidate `39f7705857bd46f0e7b2b247302e89d0aa28afed2411ff5decbd7b6541f1afa1` missed the timeout close at WriteStall and on the subsequent full-SQ tick in both independent probes (wheel-first and CQE-first, exit 1).
+
+The HTTP/1 adapter handles a session hard failure at entry to synchronization and TLS-ready processing. ConnCore records the close reason once at the timer processing point, retries required cancellation and keeps fd and storage ownership until terminal CQEs. The existing TLS transport still handles its own fatal and graceful shutdown transitions. The measured sizes remain 9840 bytes for Http1Conn and 2656 bytes for Worker.
+
+| Verification | Passed | Failed | Skipped |
+|---|---:|---:|---:|
+| Focused Debug/Werror, including the plaintext write deadline | 36 | 0 | 0 |
+| Independent OpenSSL/FakeRing probes, SQ full through WriteStall | 2 | 0 | 0 |
+| Independent OpenSSL/FakeRing probes, capacity restored before WriteStall | 2 | 0 | 0 |
+| Full host Debug/Werror, Release/Werror and ASan+UBSan/Werror | 556 each | 0 | 0 |
+| Debian Linux 6.1.176 KVM Release and ASan+UBSan | 45 each | 0 | 0 |
+
+All successful runs exited 0. Each full host and KVM selection includes 43 real io_uring tests. Two additional guest cases cover the watchdog and deadline arithmetic. The permanent regressions use real OpenSSL and FakeRing to control SQ exhaustion, repeated ticks, pending wire data and late terminal CQEs. The real-ring tests verify the engineering profiles under ordinary kernel scheduling. No sanitizer diagnostics were recorded. Layering checked 119 files with zero violations and `git diff --check` passed.
+
+Durable evidence `/home/dark/.local/state/coring5/m503-tls-hard-close.CKCYkc`. SHA-256 for `summary.json` is `3ea56d35d5d360c29bd2077a3024062c3c7883001c251834b66c76080ef36341` and SHA-256 for `SHA256SUMS` is `5016347fab96545be3cde63c6f22e731517699077d705d67c2516d8f25227c77`. M5.03 and M5 remain open pending independent acceptance.
+
+</details>
+
+<details>
+<summary>M5.03 final independent technical acceptance, 2026-12-01</summary>
+
+The independent review accepted the TLS hard-close correction and confirmed that cumulative runtime evidence meets the technical Definition of Done on the verified engineering profiles. Source diff SHA-256 `00fc2fb727d9e5227f5b728f48f8a92c841935ad38b05acae696e729c1ee5f7a`. The current source and test diff matches the archived diff byte for byte.
+
+| Verification | Passed |
+|---|---:|
+| Independent focused rerun | 19/19 |
+| Implementation focused suite | 36/36 |
+| Host Debug/Werror | 556/556 |
+| Host Release | 556/556 |
+| Host ASan+UBSan | 556/556 |
+| Debian Linux 6.1.176 KVM Release | 45/45 |
+| Debian Linux 6.1.176 KVM ASan+UBSan | 45/45 |
+
+Each full host and KVM configuration included 43 real io_uring tests. Zero skips and zero sanitizer diagnostics. Layering checked 119 files with zero violations. `git diff --check` passed. The independent review reproduced both negative controls on the previous candidate. With the SQ full through WriteStall and the next retry tick, close accounting failed in both WheelFirst and CqeFirst orderings. Both orderings passed on the accepted candidate, including the separate early SQ capacity recovery probes.
+
+The implementation evidence manifest was verified in `/home/dark/.local/state/coring5/m503-tls-hard-close.CKCYkc/`. The final independent focused logs and JUnit XML, probe logs and available probe sources are preserved in `/home/dark/.local/state/coring5/m503-tls-hard-close-review.WdZPOM/`. The copied files passed their manifest check. SHA-256 for the independent archive's `SHA256SUMS` is `e7bee432b7e70eabef63ce84e29b427cda4dbfcc1582cb5e5ef6de9186b3a339`.
+
+The owner subsequently approved that same physical host and installed kernel as the sole deployment profile. The archived environment matches the current full kernel identity, GCC, liburing and OpenSSL versions. The current base revision and source/test diff match the archive, and all three retained `coringd` executables match their archived SHA-256 values. The host JUnit records include registered buffers, multishot receive, SEND_ZC, explicit fallback, split linked completion and active TLS shutdown coverage. The archived runs satisfy the M5.03 real-ring gate. Approval required no rebuild or test rerun.
+
+</details>
 
 - [ ] **M5.04 — Reserve listener capacity before publication.** <a id="m5-04"></a>
   - **Depends on** [M5.03](#m5-03).
@@ -188,6 +442,7 @@ Each unchecked entry has a single acceptance owner. Dependencies below are closu
 - [ ] **M5.13 — Run deployment qualification.** <a id="m5-13"></a>
   - **Depends on** [M5.05](#m5-05), [M5.09](#m5-09), [M5.10](#m5-10), [M5.12](#m5-12), [M5.15](#m5-15).
   - **Blocker or constraint** Requires approved target hardware, provider, workload, numerical SLOs and regression tolerances.
+  - **Target status** The [physical CachyOS host and installed kernel](docs/OPERATIONS.md#approved-deployment-profile) are approved. Pin the deployment build and approve the remaining qualification inputs before the M5.13 run.
   - **Evidence** Real ring, Conformance, Interop, Shutdown, Reload, Security, Exhaustion, Performance, Soak.
   - **Definition of Done** On the pinned deployment build qualify HTTPS on both hops with full/resumed handshakes, records, rotation under load, overload and drain. Pass the TLS policy scan, resource and latency gates, with no failed valid handshakes attributable to kept-listener rotation. Archive run manifests, samples and dispositions for all baseline gaps.
 

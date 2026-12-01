@@ -519,3 +519,66 @@ name = "edge"
   ASSERT_NO_FATAL_FAILURE(connect(replacement.get(), true, 2, nullptr));
   EXPECT_EQ(stack.sum(&WorkerMetrics::stale_events), 0U);
 }
+
+TEST(M503TlsReal, ForcedShutdownWithEstablishedHttp1Tls) {
+  CORING5_REQUIRE_RING();
+  auto pem = [] {
+    auto preparation = start_tls_preparation(1, 2);
+    EXPECT_TRUE(preparation);
+    return preparation ? make_test_pem() : TestPem{};
+  }();
+  ASSERT_TRUE(pem);
+  const auto pem_path = "/proc/self/fd/" + std::to_string(fileno(pem.get()));
+  const std::string config = R"(
+[runtime]
+buffer_count = 16
+tls_sessions_per_worker = 2
+[[listener]]
+name = "web"
+address = "127.0.0.1:0"
+protocol = "http1"
+max_connections = 8
+route = "site"
+tls = "edge"
+[[route_set]]
+name = "site"
+[[route_set.vhost]]
+default = true
+location = [{path="/", action="respond", body="serving"}]
+[[certificate_set]]
+name = "edge"
+)" + std::format("cert_file = \"{}\"\nkey_file = \"{}\"\n", pem_path, pem_path);
+  Stack stack;
+  ASSERT_EQ(stack.start(config), "");
+  auto control = OpenSslControlScope::acquire();
+  ASSERT_TRUE(control);
+  FdOwner fd(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+  ASSERT_TRUE(fd.valid());
+  const timeval timeout{.tv_sec = 2, .tv_usec = 0};
+  ASSERT_EQ(::setsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                         sizeof(timeout)),
+            0);
+  const auto &endpoint = stack.config->current()->listeners.front().endpoint;
+  ASSERT_EQ(::connect(fd.get(), endpoint.sa(), endpoint.len), 0);
+  const std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context{
+      SSL_CTX_new(TLS_client_method()), SSL_CTX_free};
+  ASSERT_TRUE(context);
+  const std::unique_ptr<SSL, decltype(&SSL_free)> ssl{SSL_new(context.get()),
+                                                      SSL_free};
+  ASSERT_TRUE(ssl);
+  ASSERT_EQ(SSL_set_fd(ssl.get(), fd.get()), 1);
+  ASSERT_EQ(connect_tls(ssl.get()), 1);
+  constexpr std::string_view pipeline =
+      "GET / HTTP/1.1\r\nHost: localhost\r\n\r\nGET / HTTP/1.1\r\n";
+  ASSERT_EQ(SSL_write(ssl.get(), pipeline.data(), pipeline.size()),
+            static_cast<int>(pipeline.size()));
+  std::array<char, 128> response{};
+  const int n = SSL_read(ssl.get(), response.data(), response.size());
+  ASSERT_GT(n, 0);
+  EXPECT_TRUE(std::string_view(response.data(), n).starts_with("HTTP/1.1 200"));
+  stack.workers.shutdown(0ms);
+  EXPECT_EQ(stack.sum(&WorkerMetrics::conns_live), 0U);
+  EXPECT_EQ(stack.sum(&WorkerMetrics::buffers_free), 16U);
+  EXPECT_EQ(stack.sum(&WorkerMetrics::stale_events), 0U);
+  EXPECT_FALSE(Client(stack.port()).connected());
+}
