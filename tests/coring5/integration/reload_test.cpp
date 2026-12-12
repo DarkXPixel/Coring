@@ -1,4 +1,5 @@
 #include "coring5/net/ListenSocket.hpp"
+#include "coring5/runtime/Daemon.hpp"
 #include "support/TestServer.hpp"
 #include "support/TlsTestCertificate.hpp"
 #include <array>
@@ -7,10 +8,133 @@
 #include <chrono>
 #include <format>
 #include <future>
+#include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <ranges>
 #include <thread>
 #include <vector>
+
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <poll.h>
+#include <sstream>
+#include <sys/resource.h>
+#include <sys/stat.h>
+
+namespace {
+thread_local int fail_listen_after = -1;
+thread_local int fail_socket_with = 0;
+thread_local unsigned socket_calls = 0;
+thread_local int last_prepared_fd = -1;
+thread_local int fail_write_after = -1;
+thread_local bool interrupt_write = false;
+} // namespace
+
+namespace {
+thread_local bool track_control_allocations = false;
+thread_local unsigned control_allocations = 0;
+thread_local unsigned fail_allocation = 0;
+thread_local unsigned allocations_at_listen = 0;
+thread_local bool freeze_worker_on_listen = false;
+thread_local bool hold_listen = false;
+
+std::atomic<bool> freeze_requested{false};
+std::atomic<bool> worker_frozen{false};
+std::atomic<bool> release_worker{false};
+std::atomic<bool> listen_entered{false};
+std::atomic<bool> release_listen{false};
+
+class ReleaseGates {
+public:
+  ~ReleaseGates() {
+    thaw();
+    release_listen.store(true);
+    release_listen.notify_all();
+  }
+  static void thaw() {
+    freeze_requested.store(false);
+    release_worker.store(true);
+    release_worker.notify_all();
+  }
+};
+
+bool wait_until(const std::atomic<bool> &flag) {
+  const auto deadline = Coring5::Clock::now() + std::chrono::seconds{1};
+  while (!flag.load() && Coring5::Clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+  }
+  return flag.load();
+}
+} // namespace
+
+extern "C" void *__real__Znwm(std::size_t);
+extern "C" void *__wrap__Znwm(std::size_t size) {
+  if (track_control_allocations && ++control_allocations == fail_allocation) {
+    throw std::bad_alloc();
+  }
+  return __real__Znwm(size);
+}
+
+extern "C" int __real_io_uring_submit_and_wait(io_uring *, unsigned);
+extern "C" int __wrap_io_uring_submit_and_wait(io_uring *ring, unsigned n) {
+  if (freeze_requested.exchange(false)) {
+    worker_frozen.store(true);
+    release_worker.wait(false);
+    worker_frozen.store(false);
+  }
+  return __real_io_uring_submit_and_wait(ring, n);
+}
+
+extern "C" int __real_listen(int fd, int backlog);
+extern "C" int __wrap_listen(int fd, int backlog) {
+  allocations_at_listen = control_allocations;
+  if (std::exchange(freeze_worker_on_listen, false)) {
+    release_worker.store(false);
+    freeze_requested.store(true);
+    if (!wait_until(worker_frozen)) {
+      freeze_requested.store(false);
+      errno = ETIMEDOUT;
+      return -1;
+    }
+  }
+  if (std::exchange(hold_listen, false)) {
+    listen_entered.store(true);
+    release_listen.wait(false);
+  }
+  if (fail_listen_after == 0) {
+    last_prepared_fd = fd;
+    errno = EIO;
+    return -1;
+  }
+  if (fail_listen_after > 0) {
+    --fail_listen_after;
+  }
+  return __real_listen(fd, backlog);
+}
+
+extern "C" ssize_t __real_write(int fd, const void *buf, std::size_t count);
+extern "C" ssize_t __wrap_write(int fd, const void *buf, std::size_t count) {
+  if (std::exchange(interrupt_write, false)) {
+    errno = EINTR;
+    return -1;
+  }
+  if (fail_write_after >= 0 && fail_write_after-- == 0) {
+    errno = EIO;
+    return -1;
+  }
+  return __real_write(fd, buf, count);
+}
+
+extern "C" int __real_socket(int domain, int type, int protocol);
+extern "C" int __wrap_socket(int domain, int type, int protocol) {
+  ++socket_calls;
+  if (fail_socket_with) {
+    errno = std::exchange(fail_socket_with, 0);
+    return -1;
+  }
+  return __real_socket(domain, type, protocol);
+}
 
 using namespace Coring5;
 using namespace Coring5::testing;
@@ -181,6 +305,512 @@ TEST(Reload, UnderLoadDoesNotFailRequestsOnKeptListeners) {
   EXPECT_EQ(s.sum(&WorkerMetrics::stale_events), 0U);
 }
 
+namespace {
+
+std::string listener_block(std::string_view name, std::string_view address) {
+  return std::format("\n[[listener]]\nname = \"{}\"\naddress = \"{}\"\n", name,
+                     address);
+}
+
+std::string echo_config(unsigned workers, unsigned listeners) {
+  auto config = make_config(workers, {});
+  for (unsigned i = 0; i < listeners; ++i) {
+    config += listener_block(std::to_string(i), "127.0.0.1:0");
+  }
+  return config;
+}
+
+std::vector<ino_t> listening_inodes(uint16_t port) {
+  std::vector<ino_t> inodes;
+  for (const auto &file :
+       std::filesystem::directory_iterator("/proc/self/fd")) {
+    const int fd = std::stoi(file.path().filename().string());
+    int listening = 0;
+    socklen_t len = sizeof(listening);
+    if (::getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) != 0 ||
+        !listening) {
+      continue;
+    }
+    const auto endpoint = local_endpoint(fd);
+    struct stat identity{};
+    if (endpoint && endpoint->port() == port && ::fstat(fd, &identity) == 0) {
+      inodes.push_back(identity.st_ino);
+    }
+  }
+  std::ranges::sort(inodes);
+  return inodes;
+}
+
+} // namespace
+
+TEST(M504Reload, ExactCapacityRejectsOneOverAndDoesNotBorrowOutgoing) {
+  CORING5_REQUIRE_RING();
+  Stack stack;
+  ASSERT_EQ(stack.start(echo_config(1, 1024)), "");
+  const auto current = stack.config->current();
+  ASSERT_EQ(current->listeners.size(), 1024U);
+  ASSERT_TRUE(echoes(stack.port()));
+  EXPECT_NE(stack.reload(echo_config(1, 1025)).find("capacity"),
+            std::string::npos);
+  EXPECT_EQ(stack.config->current(), current);
+  auto replacement = echo_config(1, 1023);
+  replacement += listener_block("replacement", "127.0.0.1:0");
+  EXPECT_NE(stack.reload(replacement).find("capacity"), std::string::npos);
+  EXPECT_EQ(stack.config->current(), current);
+  EXPECT_TRUE(echoes(stack.port()));
+  EXPECT_EQ(stack.sum(&WorkerMetrics::stale_events), 0U);
+}
+
+TEST(M504Reload, PartialListenFailureAndOverlapKeepAdmittingConnections) {
+  CORING5_REQUIRE_RING();
+  const auto initial = echo_config(2, 1);
+  Stack stack;
+  ASSERT_EQ(stack.start(initial), "");
+  const auto current = stack.config->current();
+  const auto port = stack.port();
+  const auto inodes = listening_inodes(port);
+  ASSERT_EQ(inodes.size(), 2U);
+  Client kept(port);
+  ASSERT_TRUE(kept.connected());
+  std::atomic<unsigned> admitted{0}, failed{0};
+  std::jthread clients([&](std::stop_token stop) {
+    while (!stop.stop_requested()) {
+      if (echoes(port)) {
+        ++admitted;
+      } else {
+        ++failed;
+      }
+    }
+  });
+  const auto deadline = Clock::now() + 1s;
+  while (admitted.load() < 5 && Clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  ASSERT_GE(admitted.load(), 5U);
+
+  for (std::string_view host : {"0.0.0.0", "[::]", "[::ffff:127.0.0.1]"}) {
+    const auto candidate =
+        initial + listener_block("independent", "127.0.0.2:0") +
+        listener_block("overlap", std::format("{}:{}", host, port));
+    EXPECT_NE(stack.reload(candidate).find("overlaps active"),
+              std::string::npos);
+    EXPECT_EQ(stack.config->current(), current);
+  }
+  const auto another_port = pick_port();
+  auto candidate =
+      initial +
+      listener_block("independent", std::format("127.0.0.1:{}", another_port)) +
+      listener_block("candidate-overlap",
+                     std::format("0.0.0.0:{}", another_port));
+  EXPECT_NE(stack.reload(candidate).find("overlaps candidate"),
+            std::string::npos);
+
+  fail_listen_after = 1;
+  candidate = initial + listener_block("independent", "127.0.0.2:0");
+  const auto failure = stack.reload(candidate);
+  fail_listen_after = -1;
+  EXPECT_NE(failure.find("listen failed"), std::string::npos);
+  EXPECT_EQ(stack.config->current(), current);
+  ASSERT_GE(last_prepared_fd, 0);
+  // No descriptor-number oracle while other threads are opening clients.
+  EXPECT_EQ(stack.config->publication_status().second,
+            InstallationStatus::Applied);
+  EXPECT_EQ(listening_inodes(port), inodes);
+  EXPECT_TRUE(kept.send_all("still here"));
+  EXPECT_EQ(kept.recv_n(10), "still here");
+  // Maintenance handles late terminal rollback without a new reload.
+  const auto rollback_deadline = Clock::now() + 1s;
+  while ((stack.workers.mailbox(0).reload() ||
+          stack.workers.mailbox(1).reload()) &&
+         Clock::now() < rollback_deadline) {
+    stack.config->reap_reload();
+    std::this_thread::yield();
+  }
+  stack.config->reap_reload();
+  EXPECT_EQ(stack.reload(candidate), "");
+  clients.request_stop();
+  clients.join();
+  EXPECT_EQ(failed.load(), 0U);
+  EXPECT_GE(admitted.load(), 5U);
+}
+
+TEST(M504Reload, DeliveryReservationAndSystemFdFailuresLeaveServiceIntact) {
+  CORING5_REQUIRE_RING();
+  Stack stack;
+  ASSERT_EQ(stack.start(echo_config(2, 1)), "");
+  const auto active = stack.config->current();
+  const auto candidate = echo_config(2, 2);
+  auto busy = std::make_shared<ListenerReload>(2);
+  ASSERT_TRUE(stack.workers.mailbox(1).reserve_reload(busy));
+  EXPECT_NE(stack.reload(candidate).find("delivery capacity"),
+            std::string::npos);
+  const auto cleanup_deadline = Clock::now() + 1s;
+  while (stack.workers.mailbox(0).reload() && Clock::now() < cleanup_deadline) {
+    stack.config->reap_reload();
+    std::this_thread::yield();
+  }
+  ASSERT_FALSE(stack.workers.mailbox(0).reload());
+  stack.workers.mailbox(1).release_reload(busy.get());
+  stack.config->reap_reload();
+
+  fail_socket_with = ENFILE;
+  EXPECT_NE(stack.reload(candidate).find(std::to_string(ENFILE)),
+            std::string::npos);
+  EXPECT_EQ(stack.config->current(), active);
+  EXPECT_TRUE(echoes(stack.port()));
+  EXPECT_EQ(stack.reload(candidate), "");
+  EXPECT_TRUE(echoes(stack.port(1)));
+}
+
+TEST(M504Reload, MailboxWriteFailureBeforeAndAfterPublication) {
+  CORING5_REQUIRE_RING();
+  Stack stack;
+  ASSERT_EQ(stack.start(echo_config(2, 1)), "");
+  const auto active = stack.config->current();
+  const auto candidate = echo_config(2, 2);
+  fail_write_after = 0;
+  auto prepublication = stack.reload(candidate);
+  fail_write_after = -1;
+  EXPECT_NE(prepublication.find("notification failed"), std::string::npos);
+  EXPECT_EQ(stack.config->current(), active);
+  const auto deadline = Clock::now() + 1s;
+  while ((stack.workers.mailbox(0).reload() ||
+          stack.workers.mailbox(1).reload()) &&
+         Clock::now() < deadline) {
+    stack.config->reap_reload();
+    std::this_thread::yield();
+  }
+  stack.config->reap_reload();
+  ASSERT_FALSE(stack.workers.mailbox(0).reload());
+  ASSERT_FALSE(stack.workers.mailbox(1).reload());
+
+  fail_write_after = 2; // The first Commit notification.
+  auto committed = stack.reload(candidate);
+  fail_write_after = -1;
+  EXPECT_EQ(committed, "");
+  EXPECT_EQ(stack.config->current()->generation, active->generation + 1);
+  EXPECT_TRUE(echoes(stack.port(1)));
+}
+
+TEST(M504Mailbox, RetriesInterruptedWriteAndAcceptsSaturatedCounter) {
+  Mailbox mailbox;
+  ASSERT_TRUE(mailbox.valid());
+  interrupt_write = true;
+  EXPECT_TRUE(mailbox.notify());
+  EXPECT_FALSE(interrupt_write);
+  uint64_t count{};
+  ASSERT_EQ(::read(mailbox.event_fd(), &count, sizeof(count)), sizeof(count));
+  EXPECT_EQ(count, 1U);
+
+  constexpr uint64_t full = UINT64_MAX - 1;
+  ASSERT_EQ(::write(mailbox.event_fd(), &full, sizeof(full)), sizeof(full));
+  EXPECT_TRUE(mailbox.notify());
+  ASSERT_EQ(::read(mailbox.event_fd(), &count, sizeof(count)), sizeof(count));
+  EXPECT_EQ(count, full);
+}
+
+TEST(M504Reload, AllocationFaultAndAllocationFreePublication) {
+  CORING5_REQUIRE_RING();
+  Stack stack;
+  ASSERT_EQ(stack.start(echo_config(1, 1)), "");
+  const auto active = stack.config->current();
+  const auto candidate = echo_config(1, 2);
+  auto parsed = parse_config(candidate);
+  ASSERT_TRUE(parsed);
+  control_allocations = 0;
+  track_control_allocations = true;
+  fail_listen_after = 0;
+  auto rejected = stack.config->apply(std::move(*parsed));
+  fail_listen_after = -1;
+  track_control_allocations = false;
+  ASSERT_FALSE(rejected);
+  const auto last_allocation = allocations_at_listen;
+  ASSERT_GT(last_allocation, 0U);
+
+  const auto rollback_deadline = Clock::now() + 1s;
+  while (stack.workers.mailbox(0).reload() &&
+         Clock::now() < rollback_deadline) {
+    stack.config->reap_reload();
+    std::this_thread::yield();
+  }
+  parsed = parse_config(candidate);
+  ASSERT_TRUE(parsed);
+  control_allocations = 0;
+  fail_allocation = last_allocation;
+  track_control_allocations = true;
+  rejected = stack.config->apply(std::move(*parsed));
+  track_control_allocations = false;
+  fail_allocation = 0;
+  ASSERT_FALSE(rejected);
+  EXPECT_EQ(rejected.error(), "out of memory");
+  EXPECT_EQ(stack.config->current(), active);
+  EXPECT_FALSE(stack.workers.mailbox(0).reload());
+
+  parsed = parse_config(candidate);
+  ASSERT_TRUE(parsed);
+  control_allocations = 0;
+  track_control_allocations = true;
+  auto committed = stack.config->apply(std::move(*parsed));
+  track_control_allocations = false;
+  ASSERT_TRUE(committed) << committed.error();
+  EXPECT_TRUE(committed->workers_acked);
+  EXPECT_EQ(control_allocations, allocations_at_listen);
+  EXPECT_TRUE(echoes(stack.port(1)));
+}
+
+TEST(M504Reload, LateCommitCompletesThroughControlMaintenance) {
+  CORING5_REQUIRE_RING();
+  const auto configure = [](unsigned count) {
+    auto config = echo_config(2, count);
+    config.insert(config.find("[limits]"), "reload_ack_timeout_ms = 80\n");
+    return config;
+  };
+  Stack stack;
+  ASSERT_EQ(stack.start(configure(1)), "");
+  const auto before = stack.config->current()->generation;
+  auto parsed = parse_config(configure(2));
+  ASSERT_TRUE(parsed);
+  ReleaseGates gates;
+  freeze_worker_on_listen = true;
+  auto result = stack.config->apply(std::move(*parsed));
+  ASSERT_TRUE(result) << result.error();
+  ASSERT_TRUE(worker_frozen.load());
+  EXPECT_FALSE(result->workers_acked);
+  EXPECT_EQ(result->generation, before + 1);
+  EXPECT_EQ(stack.config->publication_status().second,
+            InstallationStatus::Pending);
+  EXPECT_NE(stack.reload(configure(2)).find("busy"), std::string::npos);
+
+  ReleaseGates::thaw();
+  const auto deadline = Clock::now() + 1s;
+  while (stack.config->publication_status().second ==
+             InstallationStatus::Pending &&
+         Clock::now() < deadline) {
+    stack.config->reap_reload();
+    std::this_thread::yield();
+  }
+  // The daemon invokes this same maintenance path on its periodic tick.
+  stack.config->reap_reload();
+  EXPECT_EQ(stack.config->publication_status().second,
+            InstallationStatus::Applied);
+  EXPECT_FALSE(stack.workers.mailbox(0).reload());
+  EXPECT_FALSE(stack.workers.mailbox(1).reload());
+  EXPECT_TRUE(echoes(stack.port(1)));
+  EXPECT_EQ(stack.reload(configure(2)), "");
+}
+
+TEST(M504Reload, StoppedWorkerLeavesIncompleteStatusAfterCleanup) {
+  CORING5_REQUIRE_RING();
+  const auto configure = [](unsigned count) {
+    auto config = echo_config(2, count);
+    config.insert(config.find("[limits]"), "reload_ack_timeout_ms = 80\n");
+    return config;
+  };
+  Stack stack;
+  ASSERT_EQ(stack.start(configure(1)), "");
+  const auto before = stack.config->current()->generation;
+  auto parsed = parse_config(configure(2));
+  ASSERT_TRUE(parsed);
+  ReleaseGates gates;
+  freeze_worker_on_listen = true;
+  auto result = stack.config->apply(std::move(*parsed));
+  ASSERT_TRUE(result) << result.error();
+  ASSERT_TRUE(worker_frozen.load());
+  EXPECT_FALSE(result->workers_acked);
+  const auto published = stack.config->current();
+  ASSERT_EQ(published->generation, before + 1);
+  EXPECT_EQ(stack.config->publication_status().second,
+            InstallationStatus::Pending);
+
+  // Both workers can receive shutdown before the blocked participant is thawed.
+  for (std::size_t w = 0; w < stack.workers.size(); ++w) {
+    stack.workers.mailbox(w).post(Shutdown{0ms});
+  }
+  ReleaseGates::thaw();
+  const auto deadline = Clock::now() + 1s;
+  while (stack.config->publication_status().second ==
+             InstallationStatus::Pending &&
+         Clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+  EXPECT_EQ(stack.config->publication_status().second,
+            InstallationStatus::Incomplete);
+  stack.config->reap_reload();
+  EXPECT_FALSE(stack.workers.mailbox(0).reload());
+  EXPECT_FALSE(stack.workers.mailbox(1).reload());
+  EXPECT_EQ(stack.config->publication_status(),
+            (std::pair{published, InstallationStatus::Incomplete}));
+  stack.workers.shutdown(0ms);
+  EXPECT_EQ(stack.config->publication_status(),
+            (std::pair{published, InstallationStatus::Incomplete}));
+}
+
+TEST(M504Reload, LatePrepareAfterDeadlineMustReleaseBeforeAdmission) {
+  CORING5_REQUIRE_RING();
+  const auto configure = [](unsigned count) {
+    auto config = echo_config(2, count);
+    config.insert(config.find("[limits]"), "reload_ack_timeout_ms = 80\n");
+    return config;
+  };
+  Stack stack;
+  ASSERT_EQ(stack.start(configure(1)), "");
+  const auto active = stack.config->current();
+  ReleaseGates gates;
+  release_worker.store(false);
+  freeze_requested.store(true);
+  ASSERT_TRUE(wait_until(worker_frozen));
+  EXPECT_NE(stack.reload(configure(2)).find("preparation timed out"),
+            std::string::npos);
+  EXPECT_EQ(stack.config->current(), active);
+  EXPECT_NE(stack.reload(configure(2)).find("busy"), std::string::npos);
+
+  ReleaseGates::thaw();
+  const auto deadline = Clock::now() + 1s;
+  while ((stack.workers.mailbox(0).reload() ||
+          stack.workers.mailbox(1).reload()) &&
+         Clock::now() < deadline) {
+    stack.config->reap_reload();
+    std::this_thread::yield();
+  }
+  stack.config->reap_reload();
+  ASSERT_FALSE(stack.workers.mailbox(0).reload());
+  ASSERT_FALSE(stack.workers.mailbox(1).reload());
+  EXPECT_EQ(stack.reload(configure(2)), "");
+  EXPECT_TRUE(echoes(stack.port(1)));
+}
+
+TEST(M504Reload, ShutdownRequestsAbortWhileControlIsStillInListen) {
+  CORING5_REQUIRE_RING();
+  Stack stack;
+  ASSERT_EQ(stack.start(echo_config(2, 1)), "");
+  const auto active = stack.config->current();
+  std::future<std::string> reload;
+  ReleaseGates gates;
+  listen_entered.store(false);
+  release_listen.store(false);
+  reload = std::async(std::launch::async, [&] {
+    hold_listen = true;
+    return stack.reload(echo_config(2, 2));
+  });
+  ASSERT_TRUE(wait_until(listen_entered));
+  stack.workers.request_stop();
+  EXPECT_EQ(stack.config->current(), active);
+  release_listen.store(true);
+  release_listen.notify_all();
+  EXPECT_NE(reload.get().find("aborted"), std::string::npos);
+  EXPECT_EQ(stack.config->current(), active);
+  EXPECT_TRUE(echoes(stack.port()));
+  stack.workers.shutdown(0ms);
+}
+
+TEST(M504Reload, RealEmfileLeavesActiveGeneration) {
+  CORING5_REQUIRE_RING();
+  EXPECT_EXIT(
+      {
+        Stack stack;
+        if (!stack.start(echo_config(1, 1)).empty()) {
+          std::_Exit(2);
+        }
+        const auto active = stack.config->current();
+        rlimit limit{};
+        if (::getrlimit(RLIMIT_NOFILE, &limit) != 0) {
+          std::_Exit(3);
+        }
+        rlimit low = limit;
+        low.rlim_cur = std::min<rlim_t>(low.rlim_cur, 128);
+        if (::setrlimit(RLIMIT_NOFILE, &low) != 0) {
+          std::_Exit(4);
+        }
+        std::vector<FdOwner> pressure;
+        while (true) {
+          FdOwner fd(::open("/dev/null", O_RDONLY | O_CLOEXEC));
+          if (!fd) {
+            break;
+          }
+          pressure.push_back(std::move(fd));
+        }
+        const FdOwner real_probe(::socket(AF_INET, SOCK_STREAM, 0));
+        const bool real_emfile = !real_probe && errno == EMFILE;
+        const auto calls = socket_calls;
+        const auto rejected = stack.reload(echo_config(1, 2));
+        const bool before_socket = calls == socket_calls;
+        pressure.clear();
+        const bool restored = ::setrlimit(RLIMIT_NOFILE, &limit) == 0;
+        const bool ok = real_emfile && before_socket && restored &&
+                        rejected.contains("insufficient reload FD budget") &&
+                        stack.config->current() == active &&
+                        echoes(stack.port()) &&
+                        stack.reload(echo_config(1, 2)).empty();
+        stack.workers.shutdown(0ms);
+        std::_Exit(ok ? 0 : 5);
+      },
+      ::testing::ExitedWithCode(0), "");
+}
+
+TEST(M504Reload, FundedCandidateLeavesFreshAdmissionAvailableThroughAbort) {
+  CORING5_REQUIRE_RING();
+  struct RestoreLimit {
+    rlimit previous{};
+    ~RestoreLimit() { EXPECT_EQ(::setrlimit(RLIMIT_NOFILE, &previous), 0); }
+  } limit;
+  ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &limit.previous), 0);
+  rlimit low = limit.previous;
+  low.rlim_cur = std::min<rlim_t>(low.rlim_cur, 128);
+  ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &low), 0);
+  Stack stack;
+  const auto config = [](unsigned count) {
+    auto text = echo_config(1, count);
+    text.insert(text.find("[limits]"), "[runtime.pools]\necho = 8\n");
+    return text;
+  };
+  const auto initial = config(1);
+  const auto candidate = config(3);
+  ASSERT_EQ(stack.start(initial), "");
+  std::vector<FdOwner> pressure;
+  for (unsigned i = 0; i < 20; ++i) {
+    pressure.emplace_back(::open("/dev/null", O_RDONLY | O_CLOEXEC));
+    ASSERT_TRUE(pressure.back());
+  }
+  const auto active = stack.config->current();
+  const auto port = stack.port();
+  const auto inodes = listening_inodes(port);
+  ASSERT_TRUE(echoes(port));
+  for (unsigned retry = 0; retry < 2; ++retry) {
+    std::future<std::string> reload;
+    ReleaseGates gates;
+    listen_entered.store(false);
+    release_listen.store(false);
+    reload = std::async(std::launch::async, [&] {
+      // Both independently bound FDs remain held throughout the gate.
+      hold_listen = true;
+      fail_listen_after = 1;
+      return stack.reload(candidate);
+    });
+    ASSERT_TRUE(wait_until(listen_entered));
+    for (unsigned n = 0; n < 4; ++n) {
+      ASSERT_TRUE(echoes(port));
+    }
+    EXPECT_EQ(stack.config->current(), active);
+    release_listen.store(true);
+    release_listen.notify_all();
+    EXPECT_NE(reload.get().find("listen failed"), std::string::npos);
+    EXPECT_EQ(listening_inodes(port), inodes);
+    const auto deadline = Clock::now() + 1s;
+    while (stack.workers.mailbox(0).reload() && Clock::now() < deadline) {
+      std::this_thread::sleep_for(1ms);
+    }
+    stack.config->reap_reload();
+    ASSERT_FALSE(stack.workers.mailbox(0).reload());
+  }
+  auto parsed = parse_config(candidate);
+  ASSERT_TRUE(parsed) << parsed.error();
+  const auto applied = stack.config->apply(std::move(*parsed));
+  ASSERT_TRUE(applied) << applied.error();
+  EXPECT_TRUE(applied->workers_acked);
+  EXPECT_TRUE(echoes(stack.port(1)));
+  EXPECT_TRUE(echoes(stack.port(2)));
+}
+
 TEST(Reload, PublishesRouteOnlyChangesAndRejectsDanglingBindings) {
   CORING5_REQUIRE_RING();
   const std::string listener = make_config(1, {}) + R"(
@@ -236,8 +866,128 @@ location = [{path="/", action="respond", body="first"}]
   EXPECT_EQ(std::get<RespondRoute>(*before.action).body(), "first");
   EXPECT_EQ(std::get<RespondRoute>(*after.action).body(), "second");
 
-  EXPECT_NE(stack.reload(listener).find("unknown route set"), std::string::npos);
+  EXPECT_NE(stack.reload(listener).find("unknown route set"),
+            std::string::npos);
   EXPECT_EQ(stack.config->current(), current);
+}
+
+TEST(M504Reload, CompatibleRenameKeepsHttpConnectionAndInode) {
+  CORING5_REQUIRE_RING();
+  const auto config = [](std::string_view name, std::string_view address,
+                         std::string_view body) {
+    return make_config(1, {}) + listener_block(name, address) +
+           std::format(R"(
+protocol = "http1"
+route = "site"
+[[route_set]]
+name = "site"
+[[route_set.vhost]]
+default = true
+location = [{{path="/", action="respond", body="{}"}}]
+)",
+                       body);
+  };
+  Stack stack;
+  ASSERT_EQ(stack.start(config("before", "127.0.0.1:0", "old")), "");
+  const auto before = stack.config->current();
+  const auto port = stack.port();
+  const auto inode = listening_inodes(port);
+  ASSERT_EQ(inode.size(), 1U);
+  Client kept(port);
+  ASSERT_TRUE(kept.connected());
+  const std::string request = "GET / HTTP/1.1\r\nHost: site\r\n\r\n";
+  const std::string response = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n";
+  ASSERT_TRUE(kept.send_all(request));
+  ASSERT_EQ(kept.recv_n(response.size() + 3), response + "old");
+  ASSERT_EQ(
+      stack.reload(config("after", std::format("127.0.0.1:{}", port), "new")),
+      "");
+  const auto after = stack.config->current();
+  EXPECT_NE(before->listeners.front().id, after->listeners.front().id);
+  EXPECT_EQ(before->listeners.front().connection_id,
+            after->listeners.front().connection_id);
+  EXPECT_EQ(listening_inodes(port), inode);
+  ASSERT_TRUE(kept.send_all(request));
+  EXPECT_EQ(kept.recv_n(response.size() + 3), response + "new");
+  Client added(port);
+  ASSERT_TRUE(added.connected());
+  ASSERT_TRUE(added.send_all(request));
+  EXPECT_EQ(added.recv_n(response.size() + 3), response + "new");
+  EXPECT_EQ(stack.sum(&WorkerMetrics::stale_events), 0U);
+}
+
+TEST(M504Reload, CompatibleRenamesAttributeEachAcceptedHttpConnection) {
+  CORING5_REQUIRE_RING();
+  char path[] = "/tmp/coring504-access.XXXXXX";
+  ASSERT_NE(::mkdtemp(path), nullptr);
+  struct TempDirectory {
+    std::filesystem::path path;
+    ~TempDirectory() {
+      std::error_code error;
+      std::filesystem::remove_all(path, error);
+    }
+  } directory{path};
+  const auto config_path = (directory.path / "config").string();
+  const auto access_path = (directory.path / "access").string();
+  const auto port = pick_port();
+  const auto config = [&](std::string_view name, std::string_view body) {
+    return make_config(1, {}) +
+           std::format("\n[access_log]\npath = \"{}\"\n", access_path) +
+           listener_block(name, std::format("127.0.0.1:{}", port)) +
+           std::format(R"(
+protocol = "http1"
+route = "site"
+[[route_set]]
+name = "site"
+[[route_set.vhost]]
+default = true
+location = [{{path="/", action="respond", body="{}"}}]
+)",
+                       body);
+  };
+  std::ofstream(config_path) << config("first", "one");
+  Daemon daemon({.config_path = config_path,
+                 .control_socket = (directory.path / "ctl").string()});
+  const auto started = daemon.start();
+  ASSERT_TRUE(started) << started.error();
+  const auto sockets = listening_inodes(port);
+  ASSERT_EQ(sockets.size(), 1U);
+  const auto exchange = [](Client &client, std::string_view body) {
+    constexpr std::string_view head =
+        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n";
+    ASSERT_TRUE(client.connected());
+    ASSERT_TRUE(client.send_all("GET / HTTP/1.1\r\nHost: site\r\n\r\n"));
+    EXPECT_EQ(client.recv_n(head.size() + body.size()),
+              std::string(head) + std::string(body));
+  };
+  {
+    Client first(port);
+    ASSERT_NO_FATAL_FAILURE(exchange(first, "one"));
+    std::ofstream(config_path) << config("second", "two");
+    EXPECT_TRUE(daemon.reload().contains("acked=true"));
+    EXPECT_EQ(listening_inodes(port), sockets);
+    ASSERT_NO_FATAL_FAILURE(exchange(first, "two"));
+    Client second(port);
+    ASSERT_NO_FATAL_FAILURE(exchange(second, "two"));
+    std::ofstream(config_path) << config("third", "tri");
+    EXPECT_TRUE(daemon.reload().contains("acked=true"));
+    EXPECT_EQ(listening_inodes(port), sockets);
+    ASSERT_NO_FATAL_FAILURE(exchange(first, "tri"));
+    ASSERT_NO_FATAL_FAILURE(exchange(second, "tri"));
+    Client third(port);
+    ASSERT_NO_FATAL_FAILURE(exchange(third, "tri"));
+  }
+  ASSERT_TRUE(daemon.stop());
+  std::ifstream log(access_path);
+  std::vector<uint32_t> ids;
+  for (std::string row; std::getline(log, row);) {
+    std::istringstream fields(row);
+    uint64_t unix_ms{}, duration{};
+    uint32_t listener{};
+    ASSERT_TRUE(fields >> unix_ms >> duration >> listener);
+    ids.push_back(listener);
+  }
+  EXPECT_EQ(ids, (std::vector<uint32_t>{1, 1, 2, 1, 2, 3}));
 }
 
 TEST(Reload, TlsEnableCommitsOnlyAfterWorkerPreparation) {
@@ -448,7 +1198,7 @@ name = "edge"
               0);
     ASSERT_EQ(::connect(fd.get(), endpoint.sa(), endpoint.len), 0);
     std::unique_ptr<SSL, decltype(close_client)> ssl{SSL_new(context.get()),
-                                                    close_client};
+                                                     close_client};
     ASSERT_TRUE(ssl);
     ASSERT_EQ(SSL_set_fd(ssl.get(), fd.get()), 1);
     if (session) {
@@ -478,6 +1228,23 @@ name = "edge"
   EXPECT_FALSE(
       stack.reload(config("/nonexistent/coring-ticket-test.pem")).empty());
   ASSERT_NO_FATAL_FAILURE(connect(first.get(), true, 1, nullptr));
+
+  fail_listen_after = 1;
+  const auto listener_failure = stack.reload(
+      replacement_config + listener_block("independent", "127.0.0.2:0") +
+      "protocol = \"http1\"\n");
+  fail_listen_after = -1;
+  EXPECT_NE(listener_failure.find("listen failed"), std::string::npos);
+  EXPECT_EQ(stack.config->current(), before);
+  ASSERT_NO_FATAL_FAILURE(connect(first.get(), true, 1, nullptr));
+  const auto rollback_deadline = Clock::now() + 1s;
+  while ((stack.workers.mailbox(0).reload() ||
+          stack.workers.mailbox(1).reload()) &&
+         Clock::now() < rollback_deadline) {
+    stack.config->reap_reload();
+    std::this_thread::yield();
+  }
+  stack.config->reap_reload();
 
   // On a warmed thread the allocation actually reaches the libcrypto error
   // reporter, during both reload and ticket rotation.
@@ -519,6 +1286,138 @@ name = "edge"
   ASSERT_NO_FATAL_FAILURE(connect(replacement.get(), true, 2, nullptr));
   EXPECT_EQ(stack.sum(&WorkerMetrics::stale_events), 0U);
 }
+
+TEST(M504Reload, ShutdownWithDelayedRealTlsWithdrawal) {
+  CORING5_REQUIRE_RING();
+  auto pem = [] {
+    auto control = start_tls_preparation(2, 4);
+    return control ? make_test_pem(1) : TestPem{};
+  }();
+  ASSERT_TRUE(pem);
+  const auto path = std::format("/proc/self/fd/{}", fileno(pem.get()));
+  const auto initial = std::string{R"(
+[runtime]
+workers = 2
+buffer_count = 16
+tick_ms = 10
+drain_timeout_ms = 100
+reload_ack_timeout_ms = 100
+tls_sessions_per_worker = 4
+[runtime.pools]
+http1 = 8
+[[listener]]
+name = "web"
+address = "127.0.0.1:0"
+protocol = "http1"
+tls = "edge"
+max_connections = 2
+[[certificate_set]]
+name = "edge"
+)"} + std::format("cert_file = \"{}\"\nkey_file = \"{}\"\n", path, path);
+  Stack stack;
+  ASSERT_EQ(stack.start(initial), "");
+  const auto before = stack.config->current()->generation;
+  auto parsed = parse_config(initial + listener_block("other", "127.0.0.1:0") +
+                             "protocol = \"http1\"\nmax_connections = 2\n");
+  ASSERT_TRUE(parsed) << parsed.error();
+  ReleaseGates gates;
+  freeze_worker_on_listen = true;
+  const auto result = stack.config->apply(std::move(*parsed));
+  ASSERT_TRUE(result) << result.error();
+  ASSERT_TRUE(worker_frozen.load());
+  EXPECT_FALSE(result->workers_acked);
+
+  auto attempt = stack.workers.mailbox(0).reload();
+  ASSERT_TRUE(attempt);
+  unsigned lagging = 0;
+  {
+    std::lock_guard lock(attempt->mutex);
+    ASSERT_TRUE(attempt->withdraw_tickets);
+    ASSERT_NE(attempt->workers[0].withdrawn, attempt->workers[1].withdrawn);
+    lagging = attempt->workers[0].withdrawn ? 1 : 0;
+    EXPECT_EQ(attempt->workers[0].state, ReloadState::Ready);
+    EXPECT_EQ(attempt->workers[1].state, ReloadState::Ready);
+  }
+  const auto published = stack.config->current();
+  EXPECT_EQ(published->generation, before + 1);
+  EXPECT_EQ(stack.config->publication_status().second,
+            InstallationStatus::Pending);
+  // Stop the lagging worker before it consumes Commit. Its withdrawal
+  // releases the healthy worker from the barrier without an Applied ACK.
+  stack.workers.mailbox(lagging).post(Shutdown{0ms});
+  ReleaseGates::thaw();
+  const auto deadline = Clock::now() + 1s;
+  while (stack.config->publication_status().second ==
+             InstallationStatus::Pending &&
+         Clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+  {
+    std::lock_guard lock(attempt->mutex);
+    EXPECT_TRUE(attempt->workers[lagging].withdrawn);
+    EXPECT_EQ(attempt->workers[lagging].state, ReloadState::Stopped);
+    EXPECT_EQ(attempt->workers[1 - lagging].state, ReloadState::Applied);
+  }
+  attempt.reset();
+  // Exercise cleanup by the real join path, independent of maintenance.
+  stack.workers.shutdown(0ms);
+  EXPECT_EQ(stack.config->publication_status(),
+            (std::pair{published, InstallationStatus::Incomplete}));
+}
+
+namespace {
+
+bool read_tls_prefix_before(SSL *ssl, int fd, std::span<char> prefix,
+                            const TimePoint deadline) {
+  while (!prefix.empty() && Clock::now() < deadline) {
+    ERR_clear_error();
+    errno = 0;
+    const int n = SSL_read(ssl, prefix.data(), static_cast<int>(prefix.size()));
+    if (n > 0) {
+      if (Clock::now() >= deadline) {
+        return false;
+      }
+      prefix = prefix.subspan(static_cast<std::size_t>(n));
+      continue;
+    }
+
+    const int read_errno = errno;
+    const int error = SSL_get_error(ssl, n);
+    if (error == SSL_ERROR_SYSCALL && read_errno == EINTR) {
+      continue;
+    }
+    if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE) {
+      return false;
+    }
+    if (read_errno == EINTR) {
+      continue;
+    }
+
+    const short events = error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT;
+    pollfd ready{fd, events, 0};
+    while (true) {
+      const auto remaining = deadline - Clock::now();
+      if (remaining <= Clock::duration::zero()) {
+        return false;
+      }
+      const auto seconds =
+          std::chrono::duration_cast<std::chrono::seconds>(remaining);
+      const auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(
+          remaining - seconds);
+      const timespec timeout{seconds.count(), nanos.count()};
+      const int status = ::ppoll(&ready, 1, &timeout, nullptr);
+      if (status > 0 && !(ready.revents & POLLNVAL)) {
+        break;
+      }
+      if (status >= 0 || errno != EINTR) {
+        return false;
+      }
+    }
+  }
+  return prefix.empty();
+}
+
+} // namespace
 
 TEST(M503TlsReal, ForcedShutdownWithEstablishedHttp1Tls) {
   CORING5_REQUIRE_RING();
@@ -572,10 +1471,15 @@ name = "edge"
       "GET / HTTP/1.1\r\nHost: localhost\r\n\r\nGET / HTTP/1.1\r\n";
   ASSERT_EQ(SSL_write(ssl.get(), pipeline.data(), pipeline.size()),
             static_cast<int>(pipeline.size()));
-  std::array<char, 128> response{};
-  const int n = SSL_read(ssl.get(), response.data(), response.size());
-  ASSERT_GT(n, 0);
-  EXPECT_TRUE(std::string_view(response.data(), n).starts_with("HTTP/1.1 200"));
+  const int flags = ::fcntl(fd.get(), F_GETFL);
+  ASSERT_GE(flags, 0);
+  ASSERT_EQ(::fcntl(fd.get(), F_SETFL, flags | O_NONBLOCK), 0);
+  constexpr std::string_view expected = "HTTP/1.1 200";
+  std::array<char, expected.size()> response{};
+  const auto read_deadline = Clock::now() + 2s;
+  ASSERT_TRUE(
+      read_tls_prefix_before(ssl.get(), fd.get(), response, read_deadline));
+  EXPECT_EQ(std::string_view(response.data(), response.size()), expected);
   stack.workers.shutdown(0ms);
   EXPECT_EQ(stack.sum(&WorkerMetrics::conns_live), 0U);
   EXPECT_EQ(stack.sum(&WorkerMetrics::buffers_free), 16U);

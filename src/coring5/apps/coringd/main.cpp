@@ -29,19 +29,6 @@ void usage() {
       stderr);
 }
 
-// Use a separate nonblocking open file description for pipes and terminals.
-void log_line(std::string_view message) {
-  const int fd = ::open("/proc/self/fd/2", O_WRONLY | O_NONBLOCK | O_CLOEXEC |
-                                               O_APPEND | O_NOCTTY);
-  if (fd >= 0) {
-    (void)::write(fd, message.data(), message.size());
-    ::close(fd);
-  } else {
-    (void)::send(STDERR_FILENO, message.data(), message.size(),
-                 MSG_DONTWAIT | MSG_NOSIGNAL);
-  }
-}
-
 } // namespace
 
 int main(int argc, char **argv) {
@@ -78,6 +65,17 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  // A reload rejection must also be reportable without opening an FD.
+  const Coring5::FdOwner diagnostic(::open(
+      "/proc/self/fd/2", O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_APPEND | O_NOCTTY));
+  const auto log_line = [&](std::string_view message) {
+    if (diagnostic) {
+      (void)::write(diagnostic.get(), message.data(), message.size());
+    } else {
+      (void)::send(STDERR_FILENO, message.data(), message.size(),
+                   MSG_DONTWAIT | MSG_NOSIGNAL);
+    }
+  };
   Coring5::Daemon daemon(opts);
   if (auto r = daemon.start(); !r) {
     log_line("coringd: " + r.error() + "\n");

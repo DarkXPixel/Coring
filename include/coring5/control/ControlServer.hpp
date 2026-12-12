@@ -9,6 +9,7 @@
 // Command handlers run serially on the control thread.
 
 #include <atomic>
+#include <cstddef>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -26,6 +27,7 @@ struct ControlHandlers {
 
 class ControlServer {
 public:
+  static constexpr std::size_t kMaxClients = 16;
   ControlServer(std::string path, ControlHandlers handlers)
       : path_(std::move(path)), handlers_(std::move(handlers)) {}
   ControlServer(const ControlServer &) = delete;

@@ -97,15 +97,12 @@ std::expected<void, std::string> Daemon::start() {
 }
 
 std::string Daemon::reload() {
-  auto parsed = load_config_file(opts_.config_path);
-  if (!parsed) {
-    return "ERR " + parsed.error();
+  if (stop_requested()) {
+    return "ERR shutdown requested";
   }
-  auto r = config_->apply(std::move(*parsed));
+  auto r = config_->reload_file(opts_.config_path);
   if (!r) {
-    return "ERR " + r.error() +
-           " (running configuration unchanged or partially applied; see "
-           "status)";
+    return "ERR " + r.error();
   }
   return std::format(
       "OK generation={} listeners_added={} removed={} "
@@ -132,19 +129,29 @@ std::string Daemon::stats() const {
 }
 
 std::string Daemon::status() const {
-  if (!config_ || !config_->current()) {
+  if (!config_) {
     return "starting";
   }
-  const auto snap = config_->current();
+  const auto [snap, installation] = config_->publication_status();
+  if (!snap) {
+    return "starting";
+  }
+  std::string_view reload_status;
+  if (installation == InstallationStatus::Pending) {
+    reload_status = " reload=pending health=degraded";
+  } else if (installation == InstallationStatus::Incomplete) {
+    reload_status = " reload=incomplete health=degraded";
+  }
   return std::format(
       "running workers={} generation={} listeners={} tls_generation={} "
-      "certificate_sets={}",
+      "certificate_sets={}{}",
       workers_.size(), snap->generation, snap->listeners.size(),
       snap->certificate_sets.empty() ? 0 : snap->generation,
-      snap->certificate_sets.size());
+      snap->certificate_sets.size(), reload_status);
 }
 
 Result<> Daemon::stop() {
+  request_stop();
   IoRecoveryDeadline deadline;
   deadline.arm(drain_budget(drain_timeout_) + kIoRecoveryGrace + Millis{1000});
   if (control_) {

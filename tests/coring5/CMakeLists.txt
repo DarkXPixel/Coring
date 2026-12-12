@@ -78,12 +78,14 @@ coring5_enable_warnings(coring5_unit_tls_ticket)
 coring5_add_test(coring5_unit_worker_fake
   SOURCES unit/worker_fake_test.cpp ${CORING5_FAKE_RING_IO_SOURCES}
     ${CORING5_SRC}/runtime/Worker.cpp ${CORING5_SRC}/runtime/Mailbox.cpp
+    ${CORING5_SRC}/net/ListenSocket.cpp
     ${CORING5_FAKE_HTTP_SOURCES}
     ${CORING5_SRC}/proto/l4/EchoConn.cpp ${CORING5_SRC}/proto/l4/L4Conn.cpp
     ${CORING5_SRC}/proto/http2/Http2Conn.cpp ${CORING5_SRC}/proto/http3/Http3Conn.cpp
   LIBS coring5_proto_http1session coring5_upstream coring5_obs coring5_tls OpenSSL::SSL Threads::Threads
   DEFINES CORING5_FAKE_RING)
 coring5_enable_warnings(coring5_unit_worker_fake)
+target_link_options(coring5_unit_worker_fake PRIVATE "-Wl,--wrap=_Znwm")
 
 # ---- integration tests (real io_uring + sockets) -----------------------------
 coring5_add_test(coring5_it_echo NEEDS_RING
@@ -91,6 +93,8 @@ coring5_add_test(coring5_it_echo NEEDS_RING
 add_dependencies(coring5_it_echo coringd)
 coring5_add_test(coring5_it_reload NEEDS_RING
   SOURCES integration/reload_test.cpp LIBS coring5_runtime OpenSSL::SSL)
+target_link_options(coring5_it_reload PRIVATE "-Wl,--wrap=listen" "-Wl,--wrap=socket"
+  "-Wl,--wrap=_Znwm" "-Wl,--wrap=io_uring_submit_and_wait" "-Wl,--wrap=write")
 coring5_add_test(coring5_it_http1_handlers NEEDS_RING
   SOURCES integration/http1_handlers_test.cpp LIBS coring5_runtime)
 coring5_add_test(coring5_it_l4 NEEDS_RING

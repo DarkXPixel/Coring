@@ -19,8 +19,14 @@ std::expected<void, std::string>
 WorkerGroup::start_workers(const RuntimeConfig &rt,
                            std::span<AccessLogRing> access_logs,
                            Millis startup_timeout, StartupHooks hooks) {
+  std::lock_guard mutation(mutation_);
   if (running_) {
     return std::unexpected("workers already started");
+  }
+  {
+    std::lock_guard state(state_);
+    stopping_ = false;
+    installation_ = InstallationStatus::Applied;
   }
   const std::size_t n = rt.workers;
   if (!access_logs.empty() && access_logs.size() != n) {
@@ -132,11 +138,43 @@ WorkerGroup::start_workers(const RuntimeConfig &rt,
     return std::unexpected(std::move(first_error));
   }
   go.set_value(true);
+  const auto &pools = rt.pool_capacity;
+  uint64_t serving_fds = 0; // accept credits are counted separately
+  for (const auto cap : pools) {
+    serving_fds += cap; // client FDs after transfer to connection slots
+  }
+  const uint64_t l4 = pools[pool_index(PoolId::L4)];
+  serving_fds += l4;
+  if (l4 != 0) {
+    ++serving_fds; // the worker opens a new retry socket before replacing its peer
+  }
+  const uint64_t http = pools[pool_index(PoolId::Http1)];
+  // HTTP owns a proxy peer OR a duplicated directory and one file/open CQE.
+  serving_fds += 2 * http;
+  if (http != 0) {
+    serving_fds += IdleUpstreams::kCapacity;
+  }
+  if (rt.tls_sessions_per_worker != 0) {
+    ++serving_fds; // one transient entropy device for the stock backend
+  }
+  serving_fds_per_worker_ = serving_fds;
   running_ = true;
   return {};
 }
 
+void WorkerGroup::request_stop() noexcept {
+  std::lock_guard state(state_);
+  stopping_ = true;
+  if (pending_) {
+    std::lock_guard attempt(pending_->mutex);
+    if (pending_->decision != ReloadDecision::Committed) {
+      pending_->decision = ReloadDecision::Aborted;
+    }
+  }
+}
+
 void WorkerGroup::shutdown(Millis drain_timeout) {
+  request_stop();
   if (!running_) {
     return;
   }
@@ -146,14 +184,24 @@ void WorkerGroup::shutdown(Millis drain_timeout) {
   for (auto &mb : mailboxes_) {
     mb->post(Shutdown{drain_timeout});
   }
+  std::lock_guard mutation(mutation_);
   for (auto &t : threads_) {
     if (t.joinable()) {
       t.join();
     }
   }
   threads_.clear();
+  std::shared_ptr<ListenerReload> terminal;
+  {
+    std::lock_guard state(state_);
+    terminal = std::move(pending_);
+    if (terminal && terminal->decision == ReloadDecision::Committed) {
+      installation_ = terminal->installation_status();
+    }
+  }
   if (tls_initialized_) {
     auto control = OpenSslControlScope::acquire();
+    terminal.reset();
     retired_tickets_.reset();
     tickets_.reset();
     tls_generations_.clear();

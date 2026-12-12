@@ -101,6 +101,9 @@ void Http1Conn::start(
   }
   context_ = &ctx;
   listener_ = ctx.accepted.listener;
+  routing_listener_ = ctx.accepted.routing_listener.value
+                          ? ctx.accepted.routing_listener
+                          : listener_;
   Http1::RequestObserver observer{
       this, [](void *self, const Http1::RequestHead &head) noexcept {
         static_cast<Http1Conn *>(self)->select_route(head);
@@ -181,12 +184,14 @@ void Http1Conn::select_route(const Http1::RequestHead &head) noexcept {
   response_status_ = 501;
 
   const auto *snapshot = context_->snapshot;
-  const auto *listener = snapshot ? snapshot->find(listener_) : nullptr;
+  const auto *listener =
+      snapshot ? snapshot->find_connection_listener(routing_listener_)
+               : nullptr;
   if (!listener || listener->route.empty()) {
     return;
   }
 
-  const auto match = snapshot->match(listener_, head.host, head.target,
+  const auto match = snapshot->match(listener->id, head.host, head.target,
                                      context_->route_scratch);
   if (!match.action) {
     response_status_ = 404;

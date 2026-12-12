@@ -100,6 +100,7 @@ static_assert(kPoolCount <= 16, "PoolId must fit in 4 bits of OpTag");
 struct AcceptInfo {
   ListenerId listener{};
   UpstreamId upstream{};
+  ListenerId routing_listener{};
 };
 
 // A connection anywhere on this worker: which pool, and the slot inside it.

@@ -96,7 +96,7 @@ Keep the implemented TLS 1.3 ingress and inline transport. **M5.03 is the first 
 
 | Phase | Dependencies and intermediate exit |
 | --- | --- |
-| M5-A — Runtime safety and correctness | M5.03 proves quiescence before reuse. M5.04 reserves listener capacity, M5.09 aligns limits, and M5.14 bounds transitively retained generations, policy changes and delayed ACK. |
+| M5-A — Runtime safety and correctness | M5.03 quiescence and M5.04 listener reservation are complete. M5.09 is next and aligns limits. M5.14 bounds transitively retained generations, policy changes and delayed ACK. |
 | M5-B — Memory architecture and resource scaling | M5.01 absorbs M5.14 reservations into one process ledger. M5.02 requires the I/O proof, ledger, limit contract and baseline disposition. M5.05 measures responder storage removed from idle HTTP/1 slots. |
 | M5-C — Cryptographic backend research | Start M5.10 on the existing runtime alongside A and B. Attribute shared synchronization, actual waits, allocator ownership and retained mappings. Establish feasibility before backend-specific scaling work. |
 | M5-D — Scalable and bounded TLS runtime | M5.06 proves application-data exchange at 63, 64, 65 and 1,024 simultaneously established sessions on one worker, including admission, idle progress, reuse and bounded work. M5.07 budgets all worker classes and measures indivisible calls. M5.08 protects admitted work. Repeat M5.10 on the integrated runtime. |

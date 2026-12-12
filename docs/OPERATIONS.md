@@ -160,7 +160,7 @@ Use the actual service PID, cgroup v2 mount and relative cgroup path. Read `memo
 
 ## Pending generations and retirement
 
-Today reload can report OK with acked=false and status can show the published generation. This records a timed-out wait, while individual workers may still apply. Current status cannot prove per-worker convergence or final reclamation. With the M6 contract, status reports PENDING and DEGRADED plus the transaction, applied/lagging worker sets, worker generations, ACK ages, heartbeats, retirement count/bytes and reasons. Keep the Unix control path available to poll status and request shutdown.
+After Commit, `acked=false` reports that full installation was not acknowledged during the wait. Status shows the published generation and `reload=pending health=degraded` while terminal outcomes are outstanding. A late full ACK clears pending. If a worker stops before installation, the outcome remains visible as `reload=incomplete health=degraded` after terminal cleanup. Status does not expose per-worker convergence or final resource reclamation. The detailed diagnostics below describe the M6 target.
 
 1. Identify the published generation, current transaction and each applied generation. Check last heartbeat, ring progress, timer lateness and ACK age to distinguish delayed work from a stalled worker. Record timestamps, reason-specific events and transaction outcome.
 2. Keep healthy workers serving. Reuse the transaction identity to inspect an existing request. A different reload is busy while publication is PENDING. A late ACK completes normally. No automatic rollback takes place.

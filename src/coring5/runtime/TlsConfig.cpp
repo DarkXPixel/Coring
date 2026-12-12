@@ -90,7 +90,7 @@ TlsGenerations::prepare(std::span<const CertificateSetSpec> specs) {
   return prepare_certificates(specs);
 }
 
-void TlsGenerations::publish(
+void TlsGenerations::stage(
     const std::shared_ptr<const PreparedTls> &catalogue) {
   if (catalogue) {
     Generation generation{catalogue, {}};
@@ -100,7 +100,6 @@ void TlsGenerations::publish(
     }
     generations_.push_back(std::move(generation));
   }
-  current_ = catalogue.get();
 }
 
 void TlsGenerations::collect() {

@@ -88,6 +88,9 @@ public:
   [[nodiscard]] bool accept_multishot(int fd, OpTag t) noexcept {
     return rec(OpKind::Accept, t, fd, nullptr, 0, 0, true);
   }
+  [[nodiscard]] bool accept_once(int fd, OpTag t) noexcept {
+    return rec(OpKind::Accept, t, fd);
+  }
   bool poll_disconnect(int fd, OpTag t) noexcept {
     return rec(OpKind::Disconnect, t, fd);
   }

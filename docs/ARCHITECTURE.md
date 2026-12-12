@@ -98,14 +98,14 @@ ControlServer thread                     BufferRing (provided buffers, one slab)
 ConfigManager: parse, validate,          HandlePool<Connection>, HandlePool<ListenerSlot>
   bind sockets, build snapshot           TimerWheel (intrusive nodes)
                                          shared_ptr<const ConfigSnapshot>
-        │  Mailbox (mutex+vector+eventfd)  ▲   ReloadAck (atomic counter)
+        │  Mailbox (fixed lanes+eventfd)  ▲   Reload results and ticket ACKs
         └──────────────────────────────────┘   WorkerMetrics shard (single writer)
 ```
 
 - **Workers share nothing mutable.** Cross-thread edges: the mailbox
-  (control→worker, cold), `ReloadAck` (worker→control), and metric shards
+  (control→worker, cold), reload results and ticket ACKs (worker→control), and metric shards
   (single writer per shard, relaxed atomics, read by the control thread).
-- **I5 requires infallible publication.** Config, socket binding, backend resolution and certificates are prepared before publish. The current listener-slot allocation after publication is a confirmed gap tracked in M5.04.
+- **I5 requires infallible publication.** Config, socket binding, backend resolution and certificates are prepared before publish. Workers reserve concrete listener slots and control reserves delivery lanes before publication. [Reload protocol](CONFIG_AND_RELOAD.md#3-the-reload-protocol)
 - **Startup is two-phase.** `WorkerGroup::start()` creates each `Worker` _on its
   own thread_ (invariant I1), waits for every `init()` result, and only then
   releases all workers to run. If any worker fails (pin, ring, buffer ring) all
@@ -268,13 +268,15 @@ M5.08 separates admission for TCP connections, TLS handshakes, established TLS s
 
 ## 7. HTTP/1.1 data path (M4)
 
+Production listeners use one-shot accept. Each listener holds one worker-local credit through its target CQE and FD handoff. Rearming is bounded to 32 visits per loop, with a FIFO and a single early SQ opportunity after a pass without accept progress. One-shot uses an SQE per successful connection and can increase ring enters. Batching remains in place. Throughput and latency have not been benchmarked for this change.
+
 The sketch covers the plaintext HTTP/1 path. The shared Exchange layer and
 protocol adapter design are described in the accepted
 [ADR 0010](adr/0010-m4-exchange-layer-sessions-tls-static.md).
 
 ```mermaid
 flowchart TD
-  A[multishot accept] --> B[Connection slot]
+  A[one-shot accept] --> B[Connection slot]
   B --> C[recv, provided buffer]
   C --> D[Http1 parse_head]
   D -->|NeedMore: copy to bounded staging| C

@@ -42,7 +42,10 @@ class TlsGenerations {
 public:
   [[nodiscard]] std::expected<std::shared_ptr<const PreparedTls>, std::string>
   prepare(std::span<const CertificateSetSpec> specs);
-  void publish(const std::shared_ptr<const PreparedTls> &catalogue);
+  void stage(const std::shared_ptr<const PreparedTls> &catalogue);
+  void publish(const std::shared_ptr<const PreparedTls> &catalogue) noexcept {
+    current_ = catalogue.get();
+  }
   void collect(); // prepare, publish and collect require the control arena
   void clear();   // after all workers join, including their sessions
 

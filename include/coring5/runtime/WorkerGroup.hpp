@@ -34,6 +34,7 @@ public:
 
   // Graceful: stop accepting, drain connections up to `drain_timeout`, join.
   void shutdown(Millis drain_timeout);
+  void request_stop() noexcept;
 
   [[nodiscard]] std::size_t size() const noexcept { return mailboxes_.size(); }
   [[nodiscard]] Mailbox &mailbox(std::size_t i) { return *mailboxes_[i]; }
@@ -61,6 +62,14 @@ private:
   std::vector<std::unique_ptr<Mailbox>> mailboxes_;
   std::unique_ptr<WorkerMetrics[]> metrics_;
   std::vector<std::thread> threads_;
+  // Only control mutations take mutation_. The short state lock protects
+  // admission/publication and is never held across a mailbox operation.
+  std::mutex mutation_;
+  std::mutex state_;
+  std::shared_ptr<ListenerReload> pending_;
+  uint64_t serving_fds_per_worker_{0};
+  InstallationStatus installation_{InstallationStatus::Applied};
+  bool stopping_{false};
   bool running_{false};
   bool tls_initialized_{false};
 };

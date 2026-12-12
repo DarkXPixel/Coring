@@ -54,6 +54,7 @@ public:
 
   // --- submission (all return false if no SQE could be obtained) ---
   [[nodiscard]] bool accept_multishot(int listen_fd, OpTag tag) noexcept;
+  [[nodiscard]] bool accept_once(int listen_fd, OpTag tag) noexcept;
   [[nodiscard]] bool poll_disconnect(int fd, OpTag tag) noexcept;
   [[nodiscard]] bool poll_multishot(int fd, OpTag tag) noexcept;
   [[nodiscard]] bool open_file(int dir, const char *path, open_how *how,

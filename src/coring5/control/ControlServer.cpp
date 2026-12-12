@@ -85,7 +85,6 @@ void ControlServer::stop() {
 namespace {
 using Clock = std::chrono::steady_clock;
 constexpr auto kTimeout = std::chrono::seconds(1);
-constexpr std::size_t kClients = 16;
 
 bool retryable() {
   return errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK;
@@ -111,12 +110,12 @@ struct ControlServer::Client {
 };
 
 void ControlServer::run() {
-  std::array<Client, kClients> clients{};
+  std::array<Client, kMaxClients> clients{};
   Clock::time_point accept_after{};
   while (running_.load()) {
     const auto now = Clock::now();
     auto next = Clock::time_point::max();
-    std::array<pollfd, kClients + 2> fds{};
+    std::array<pollfd, kMaxClients + 2> fds{};
     if (accept_after > now) {
       next = accept_after;
     }

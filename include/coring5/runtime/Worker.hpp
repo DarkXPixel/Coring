@@ -33,6 +33,9 @@
 
 namespace Coring5 {
 
+// Each occupied listener slot can hold one outstanding accept FD credit.
+inline constexpr uint32_t kMaxListenersPerWorker = 1024;
+
 class OpenSslCertificateSet;
 
 struct WorkerInit {
@@ -67,6 +70,8 @@ private:
     ListenerSlot(ListenerId i, FdOwner f) : id(i), fd(std::move(f)) {}
     ListenerId id;
     FdOwner fd;
+    Endpoint endpoint;
+    bool staged{false};
     std::shared_ptr<const OpenSslCertificateSet> certificates;
     uint8_t pending_ops{0}; // accept (until a CQE without F_MORE) + cancel
     bool accept_armed{false};
@@ -74,6 +79,9 @@ private:
     bool removing{false};
     CancelQueue<Handle>::Node cancel_retry;
     bool rearm{false}; // accept ended with an error: re-arm on the next tick
+#ifdef CORING5_FAKE_RING
+    bool legacy_multishot{false};
+#endif
   };
 
   // ---- completion dispatch ----
@@ -88,11 +96,26 @@ private:
 
   // ---- control messages ----
   void prepare_tls(const PrepareTls &msg);
+  void process_reload(bool stopping);
+  const char *reserve_listeners(const ListenerReload &attempt);
+  void discard_listener_reservations();
+  void apply_reload(const ListenerReload &attempt, ReloadWorker &payload);
+  void install_config(const std::shared_ptr<const ConfigSnapshot> &snapshot,
+                      const std::shared_ptr<const StaticRoots> &roots,
+                      UpstreamPool &upstreams, const OpenSslTicketKeys *keys);
+  void
+  install_certificates(const std::shared_ptr<const PreparedTls> &catalogue);
+#ifdef CORING5_FAKE_RING
   void apply(ApplyConfig &msg);
+#endif
   void begin_shutdown(const Shutdown &msg);
 
   // ---- helpers ----
-  void arm_accept(Handle h, ListenerSlot &slot);
+  void queue_accept(Handle h, ListenerSlot &slot);
+  bool arm_queued_accepts(unsigned budget);
+#ifdef CORING5_FAKE_RING
+  void arm_accept(Handle h, ListenerSlot &slot); // legacy multishot fixtures
+#endif
   void remove_listener(Handle h, ListenerSlot &slot);
   void maybe_free_listener(Handle h, ListenerSlot &slot);
   void stop_infrastructure();
@@ -128,6 +151,7 @@ private:
   IdleUpstreams idle_upstreams_;
   std::unique_ptr<ExchangePool> exchanges_;
   CancelQueue<Handle> listener_cancels_;
+  CancelQueue<Handle> listener_accepts_;
   CancelQueue<ConnRef> connection_cancels_;
   std::unique_ptr<HandlePool<ListenerSlot>> listeners_;
   OpenSslTicketState tickets_;
@@ -135,12 +159,16 @@ private:
   std::unique_ptr<ConnPools> connections_;
 
   __kernel_timespec tick_ts_{};
+#ifdef CORING5_FAKE_RING
   std::vector<Message> inbox_;
+#endif
+  std::vector<Handle> staged_listeners_;
   std::vector<Handle> closed_listeners_;
   IoRecoveryDeadline recovery_deadline_;
   Phase phase_{Phase::Running};
   bool inbox_ready_{false};
   bool tick_ready_{false};
+  bool accept_needs_slot_{false};
   bool done_{false};
   bool tick_armed_{false}; // re-armed from the loop if the SQ was full
   bool mailbox_armed_{false};

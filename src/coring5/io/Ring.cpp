@@ -116,6 +116,20 @@ bool Ring::accept_multishot(int listen_fd, OpTag tag) noexcept {
   return true;
 }
 
+bool Ring::accept_once(int listen_fd, OpTag tag) noexcept {
+  // The worker batches accept retries after protocol and infrastructure work.
+  // Leave saturation recovery to the next loop instead of forcing an enter.
+  auto *s = io_uring_get_sqe(&ring_);
+  if (!s) {
+    ++sq_full_;
+    return false;
+  }
+  io_uring_prep_accept(s, listen_fd, nullptr, nullptr,
+                       SOCK_NONBLOCK | SOCK_CLOEXEC);
+  io_uring_sqe_set_data64(s, tag.raw);
+  return true;
+}
+
 bool Ring::poll_disconnect(int fd, OpTag tag) noexcept {
   auto *s = sqe();
   if (!s) {

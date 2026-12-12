@@ -16,11 +16,25 @@
 #include <sys/wait.h>
 #include <thread>
 
+namespace {
+thread_local bool count_new = false;
+thread_local unsigned new_calls = 0;
+} // namespace
+
+extern "C" void *__real__Znwm(std::size_t);
+extern "C" void *__wrap__Znwm(std::size_t bytes) {
+  if (count_new) {
+    ++new_calls;
+  }
+  return __real__Znwm(bytes);
+}
+
 namespace Coring5 {
 
 class WorkerRingTest : public ::testing::Test {
 protected:
-  void start_worker(uint32_t tls_capacity = 0, Millis drain = Millis{10000}) {
+  void start_worker(uint32_t tls_capacity = 0, Millis drain = Millis{10000},
+                    WorkerId id = {}) {
     // init() blocks signals on the issuing thread, just as in WorkerGroup.
     ASSERT_EQ(pthread_sigmask(SIG_SETMASK, nullptr, &old_mask_), 0);
     RuntimeConfig runtime;
@@ -35,7 +49,7 @@ protected:
         Limits{}.max_head_bytes + runtime.buffer_size;
     runtime.pool_capacity[pool_index(PoolId::Http1)] = 2;
     runtime.pool_capacity[pool_index(PoolId::L4)] = 1;
-    worker = std::make_unique<Worker>(WorkerInit{.id = {},
+    worker = std::make_unique<Worker>(WorkerInit{.id = id,
                                                  .runtime = runtime,
                                                  .mailbox = &mailbox,
                                                  .metrics = &metrics});
@@ -326,6 +340,23 @@ protected:
   Handle listener_handle(ListenerId id) const {
     return worker->find_listener(id);
   }
+  std::shared_ptr<ListenerReload>
+  prepare_reload(std::shared_ptr<ConfigSnapshot> snapshot,
+                 std::size_t workers = 1) {
+    auto attempt = std::make_shared<ListenerReload>(workers);
+    attempt->snapshot = std::move(snapshot);
+    attempt->base_generation = worker->snapshot_->generation;
+    attempt->decision = ReloadDecision::Preparing;
+    EXPECT_TRUE(mailbox.reserve_reload(attempt));
+    return attempt;
+  }
+  const auto &staged() const { return worker->staged_listeners_; }
+  auto *get_listener(Handle handle) { return worker->listeners_->get(handle); }
+  bool destroy_unarmed_listener(Handle handle) {
+    return worker->listeners_->destroy(handle);
+  }
+
+  ListenerId last_accept_id() const { return worker->ctx_->accepted.listener; }
   unsigned retry_visits() { return worker->retry_cancels(); }
 
   sigset_t old_mask_{};
@@ -758,6 +789,469 @@ class M503Listener : public WorkerRingTest {
 protected:
   void SetUp() override { ASSERT_NO_FATAL_FAILURE(start_worker()); }
 };
+
+class M504Listener : public M503Listener {};
+
+TEST_F(M504Listener, FreeSlotsAreReservedBeforeCommitEvenWithFullSq) {
+  auto config = copy_snapshot();
+  config->generation = 1;
+  auto &spec = config->listeners.emplace_back();
+  spec.id = ListenerId{1};
+  auto attempt = prepare_reload(config);
+  attempt->add.push_back(spec.id);
+  const int fd = ::dup(mailbox.event_fd());
+  ASSERT_GE(fd, 0);
+  attempt->workers[0].fds.emplace_back(fd);
+
+  notify_mailbox();
+  step();
+  ASSERT_EQ(attempt->workers[0].state, ReloadState::Ready);
+  ASSERT_EQ(staged().size(), 1U);
+  const auto handle = staged().front();
+  const auto *reserved = get_listener(handle);
+  ASSERT_NE(reserved, nullptr);
+  EXPECT_FALSE(reserved->fd);
+  EXPECT_EQ(get(metrics.config_generation), 0U);
+
+  ring->sq_capacity = 0;
+  attempt->decision = ReloadDecision::Committed;
+  // No notification. Terminal tick completion drives fallback and makes
+  // rearming the tick fail while the SQ remains full.
+  tick_without_mailbox();
+  ring->pending.reserve(8);
+  ring->submitted.reserve(8);
+  ring->outstanding.reserve(8);
+  new_calls = 0;
+  count_new = true;
+  step();
+  count_new = false;
+  EXPECT_EQ(new_calls, 0U);
+  EXPECT_EQ(attempt->workers[0].state, ReloadState::Applied);
+  EXPECT_FALSE(attempt->workers[0].fds.front());
+  const auto *installed = get_listener(handle);
+  ASSERT_NE(installed, nullptr);
+  EXPECT_EQ(installed->fd.get(), fd);
+  EXPECT_FALSE(installed->accept_armed);
+  EXPECT_NE(installed->cancel_retry.next, &installed->cancel_retry);
+  EXPECT_EQ(get(metrics.config_generation), 1U);
+  EXPECT_FALSE(mailbox.reload());
+
+  ring->sq_capacity = ~0U;
+  auto observer = std::move(ring->after_batch);
+  ring->after_batch = [&] {
+    // A listener that made no progress gets one SQ slot before CQ callbacks
+    // could refill the SQ. Other accept work stays in the normal batch.
+    EXPECT_EQ(queued(OpKind::Accept, fd).tag.handle().gen, handle.gen);
+  };
+  step(); // bounded enter when the tick could not be armed
+  ring->after_batch = std::move(observer);
+  EXPECT_EQ(queued(OpKind::Accept, fd).tag.handle().gen, handle.gen);
+  EXPECT_FALSE(queued(OpKind::Accept, fd).multishot);
+}
+
+TEST_F(M504Listener, FullPoolNeverBorrowsOutgoingSlots) {
+  const ListenerId outgoing{1};
+  const auto out = add_fake_listener(outgoing, FdOwner{}, false);
+  ASSERT_TRUE(out.valid());
+  for (uint32_t i = 2; i <= listener_capacity(); ++i) {
+    ASSERT_TRUE(add_fake_listener(ListenerId{i}, FdOwner{}, false).valid());
+  }
+  auto config = copy_snapshot();
+  config->generation = 1;
+  config->listeners.emplace_back().id = ListenerId{listener_capacity() + 1};
+  auto attempt = prepare_reload(config);
+  attempt->add.push_back(config->listeners.front().id);
+  attempt->remove.push_back(outgoing);
+  notify_mailbox();
+  step();
+  EXPECT_EQ(attempt->workers[0].state, ReloadState::Rejected);
+  EXPECT_STREQ(attempt->workers[0].failure, "listener slot capacity exhausted");
+  EXPECT_EQ(get(metrics.config_generation), 0U);
+  EXPECT_EQ(listener_handle(outgoing).gen, out.gen);
+  attempt->decision = ReloadDecision::Aborted;
+  tick_without_mailbox();
+  step();
+  EXPECT_EQ(attempt->workers[0].state, ReloadState::Aborted);
+  EXPECT_FALSE(mailbox.reload());
+  EXPECT_NE(get_listener(out), nullptr);
+}
+
+TEST_F(M504Listener, OneShotCreditSurvivesCancelUntilLateSuccessfulAccept) {
+  auto config = copy_snapshot();
+  config->generation = 1;
+  const auto id = config->listeners.emplace_back().id = ListenerId{1};
+  auto install = prepare_reload(config);
+  install->add.push_back(id);
+  const int fd = ::dup(mailbox.event_fd());
+  ASSERT_GE(fd, 0);
+  install->workers[0].fds.emplace_back(fd);
+  notify_mailbox();
+  step();
+  ASSERT_EQ(install->workers[0].state, ReloadState::Ready);
+  install->decision = ReloadDecision::Committed;
+  notify_mailbox();
+  step();
+  const auto target = queued(OpKind::Accept, fd);
+  ASSERT_FALSE(target.multishot);
+
+  auto empty = copy_snapshot();
+  empty->generation = 2;
+  empty->listeners.clear();
+  auto retire = prepare_reload(empty);
+  retire->remove.push_back(id);
+  notify_mailbox();
+  step();
+  ASSERT_EQ(retire->workers[0].state, ReloadState::Ready);
+  retire->decision = ReloadDecision::Committed;
+  notify_mailbox();
+  step();
+  ring->complete(queued(OpKind::Cancel, fd).tag, 0);
+  step();
+  const auto *pinned = get_listener(target.tag.handle());
+  ASSERT_NE(pinned, nullptr);
+  EXPECT_TRUE(pinned->accept_armed);
+  EXPECT_EQ(pinned->pending_ops, 1U);
+
+  const int late = ::dup(mailbox.event_fd());
+  ASSERT_GE(late, 0);
+  ring->complete(target.tag, late);
+  step();
+  EXPECT_EQ(::fcntl(late, F_GETFD), -1);
+  EXPECT_EQ(::fcntl(fd, F_GETFD), -1);
+  EXPECT_EQ(get_listener(target.tag.handle()), nullptr);
+  EXPECT_EQ(get(metrics.stale_events), 0U);
+}
+
+TEST_F(M504Listener, OneShotListenersAllArmWithSingleSqSlotAvailable) {
+  auto config = copy_snapshot();
+  config->generation = 1;
+  auto attempt = prepare_reload(config);
+  constexpr unsigned count = 40;
+  for (unsigned i = 1; i <= count; ++i) {
+    const auto id = config->listeners.emplace_back().id = ListenerId{i};
+    attempt->add.push_back(id);
+    const int fd = ::dup(mailbox.event_fd());
+    ASSERT_GE(fd, 0);
+    attempt->workers[0].fds.emplace_back(fd);
+  }
+  notify_mailbox();
+  step();
+  ASSERT_EQ(attempt->workers[0].state, ReloadState::Ready);
+  ring->sq_capacity = 1;
+  attempt->decision = ReloadDecision::Committed;
+  notify_mailbox();
+  step();
+  for (unsigned i = 1; i < count; ++i) {
+    ASSERT_LE(ring->pending.size(), 1U);
+    step();
+  }
+  for (const auto id : attempt->add) {
+    const auto *slot = get_listener(listener_handle(id));
+    ASSERT_NE(slot, nullptr);
+    EXPECT_TRUE(slot->accept_armed);
+    EXPECT_EQ(slot->pending_ops, 1U);
+  }
+}
+
+TEST_F(M504Listener, AsymmetricCapacityRequiresBothWorkersToReserve) {
+  struct Peer : M504Listener {
+    using M504Listener::add_fake_listener;
+    using M504Listener::destroy_unarmed_listener;
+    using M504Listener::get_listener;
+    using M504Listener::mailbox;
+    using M504Listener::notify_mailbox;
+    using M504Listener::staged;
+    using M504Listener::start_worker;
+    using M504Listener::step;
+    ~Peer() override {
+      if (worker) {
+        cleanup_worker();
+      }
+    }
+    void TestBody() override {}
+  } peer;
+  ASSERT_NO_FATAL_FAILURE(peer.start_worker(0, Millis{0}, WorkerId{1}));
+  Handle last{};
+  for (uint32_t i = 1; i <= listener_capacity(); ++i) {
+    last = peer.add_fake_listener(ListenerId{i}, FdOwner{}, false);
+    ASSERT_TRUE(last.valid());
+  }
+  const ListenerId added{listener_capacity() + 1};
+  auto config = copy_snapshot();
+  config->generation = 1;
+  config->listeners.emplace_back().id = added;
+  const auto drive = [&] {
+    notify_mailbox();
+    peer.notify_mailbox();
+    step();
+    peer.step();
+  };
+  for (unsigned retry = 0; retry < 2; ++retry) {
+    auto attempt = prepare_reload(config, 2);
+    attempt->add.push_back(added);
+    ASSERT_TRUE(peer.mailbox.reserve_reload(attempt));
+    drive();
+    ASSERT_EQ(attempt->workers[0].state, ReloadState::Ready);
+    ASSERT_EQ(staged().size(), 1U);
+    const auto reserved = staged().front();
+    EXPECT_EQ(attempt->workers[1].state, ReloadState::Rejected);
+    EXPECT_TRUE(peer.staged().empty());
+    EXPECT_EQ(get(metrics.config_generation), 0U);
+    attempt->decision = ReloadDecision::Aborted;
+    drive();
+    EXPECT_FALSE(mailbox.reload());
+    EXPECT_FALSE(peer.mailbox.reload());
+    EXPECT_EQ(get_listener(reserved), nullptr);
+    EXPECT_NE(peer.get_listener(last), nullptr);
+  }
+
+  ASSERT_TRUE(peer.destroy_unarmed_listener(last));
+  auto attempt = prepare_reload(config, 2);
+  attempt->add.push_back(added);
+  ASSERT_TRUE(peer.mailbox.reserve_reload(attempt));
+  drive();
+  ASSERT_EQ(attempt->workers[0].state, ReloadState::Ready);
+  ASSERT_EQ(attempt->workers[1].state, ReloadState::Ready);
+  ASSERT_EQ(staged().size(), 1U);
+  ASSERT_EQ(peer.staged().size(), 1U);
+  const std::array handles{staged().front(), peer.staged().front()};
+  EXPECT_EQ(handles[1].index, last.index);
+  EXPECT_NE(handles[1].gen, last.gen);
+  std::array<int, 2> fds{};
+  for (unsigned w = 0; w < fds.size(); ++w) {
+    fds[w] = ::dup(mailbox.event_fd());
+    ASSERT_GE(fds[w], 0);
+    attempt->workers[w].fds.emplace_back(fds[w]);
+  }
+  attempt->decision = ReloadDecision::Committed;
+  drive();
+  EXPECT_EQ(attempt->workers[0].state, ReloadState::Applied);
+  EXPECT_EQ(attempt->workers[1].state, ReloadState::Applied);
+  const auto *installed = get_listener(handles[0]);
+  const auto *peer_installed = peer.get_listener(handles[1]);
+  ASSERT_NE(installed, nullptr);
+  ASSERT_NE(peer_installed, nullptr);
+  EXPECT_EQ(installed->fd.get(), fds[0]);
+  EXPECT_EQ(peer_installed->fd.get(), fds[1]);
+}
+
+TEST_F(M504Listener, LateCommitBarrierKeepsServingAndShutdownIsIndependent) {
+  auto config = copy_snapshot();
+  config->generation = 1;
+  auto &spec = config->listeners.emplace_back();
+  spec.id = ListenerId{2};
+  auto attempt = prepare_reload(config, 2);
+  attempt->add.push_back(spec.id);
+  const int fd = ::dup(mailbox.event_fd());
+  ASSERT_GE(fd, 0);
+  attempt->workers[0].fds.emplace_back(fd);
+  notify_mailbox();
+  step();
+  ASSERT_EQ(attempt->workers[0].state, ReloadState::Ready);
+  const auto reserved = staged().front();
+  attempt->withdraw_tickets = true;
+  attempt->decision = ReloadDecision::Committed;
+  tick_without_mailbox();
+  step();
+  EXPECT_TRUE(attempt->workers[0].withdrawn);
+  EXPECT_EQ(attempt->workers[0].state, ReloadState::Ready);
+  EXPECT_EQ(get(metrics.config_generation), 0U);
+  EXPECT_NE(get_listener(reserved), nullptr);
+  EXPECT_GE(fcntl(fd, F_GETFD), 0);
+
+  mailbox.post(Shutdown{Millis{0}});
+  tick_without_mailbox(); // no mailbox CQE
+  step();
+  EXPECT_EQ(attempt->workers[0].state, ReloadState::Stopped);
+  EXPECT_EQ(get(metrics.config_generation), 0U);
+  EXPECT_EQ(fcntl(fd, F_GETFD), -1);
+  EXPECT_EQ(get_listener(reserved), nullptr);
+  EXPECT_FALSE(mailbox.reload());
+}
+
+TEST_F(WorkerRingTest, TicketBarrierLetsHealthyWorkerCompleteActiveIo) {
+  auto config = copy_snapshot();
+  config->generation = 1;
+  auto attempt = prepare_reload(config, 2);
+  notify_mailbox();
+  step();
+  ASSERT_EQ(attempt->workers[0].state, ReloadState::Ready);
+
+  attempt->withdraw_tickets = true;
+  attempt->decision = ReloadDecision::Committed;
+  notify_mailbox();
+  ring->complete(send.tag, static_cast<int32_t>(send.len));
+  step();
+  EXPECT_EQ(get(metrics.bytes_out), send.len);
+  EXPECT_EQ(get(metrics.config_generation), 0U);
+  EXPECT_TRUE(attempt->workers[0].withdrawn);
+  EXPECT_EQ(attempt->workers[0].state, ReloadState::Ready);
+
+  attempt->workers[1].withdrawn = true;
+  tick_without_mailbox();
+  step();
+  EXPECT_EQ(attempt->workers[0].state, ReloadState::Applied);
+  EXPECT_EQ(get(metrics.config_generation), 1U);
+  EXPECT_FALSE(mailbox.reload());
+}
+
+TEST_F(WorkerRingTest,
+       CompatibleReuseRoutesLateAcceptUsingInstalledGeneration) {
+  const auto handle = accept_tag.handle();
+  auto config = copy_snapshot();
+  config->generation = 1;
+  auto &spec = config->listeners.front();
+  spec.connection_id = spec.id;
+  const auto old_id = spec.id;
+  spec.id = ListenerId{2};
+  auto attempt = prepare_reload(config);
+  attempt->reuse.push_back({old_id, spec.id});
+  attempt->remove.push_back(old_id);
+  notify_mailbox();
+  step();
+  ASSERT_EQ(attempt->workers[0].state, ReloadState::Ready);
+  ASSERT_TRUE(staged().empty());
+  const auto *before_slot = get_listener(handle);
+  ASSERT_NE(before_slot, nullptr);
+  ASSERT_EQ(before_slot->pending_ops, 1U);
+
+  attempt->decision = ReloadDecision::Committed;
+  notify_mailbox();
+  const int accepted_before = ::dup(mailbox.event_fd());
+  ASSERT_GE(accepted_before, 0);
+  ring->complete(accept_tag, accepted_before, IORING_CQE_F_MORE);
+  step(); // This CQ batch precedes installation.
+  ASSERT_EQ(attempt->workers[0].state, ReloadState::Applied);
+  EXPECT_EQ(last_accept_id(), old_id);
+  EXPECT_EQ(listener_handle(spec.id).gen, handle.gen);
+  const auto *after_slot = get_listener(handle);
+  ASSERT_NE(after_slot, nullptr);
+  EXPECT_EQ(after_slot->fd.get(), listener);
+  EXPECT_EQ(after_slot->pending_ops, 1U);
+  EXPECT_TRUE(after_slot->accept_armed);
+  const auto recv = queued(OpKind::Recv, accepted_before);
+  ring->complete(recv.tag, -ECONNRESET);
+  step();
+
+  const int accepted_after = ::dup(mailbox.event_fd());
+  ASSERT_GE(accepted_after, 0);
+  ring->complete(accept_tag, accepted_after, IORING_CQE_F_MORE);
+  step(); // Same kernel tag, now under the installed generation.
+  EXPECT_EQ(last_accept_id(), spec.id);
+  EXPECT_EQ(get(metrics.stale_events), 0U);
+  EXPECT_EQ(listener_handle(spec.id).index, handle.index);
+}
+
+TEST_F(WorkerRingTest, OutgoingAcceptMayRearmWhileIndependentSlotIsReserved) {
+  auto config = copy_snapshot();
+  config->generation = 1;
+  config->listeners.front().id = ListenerId{2};
+  auto attempt = prepare_reload(config);
+  attempt->add.push_back(ListenerId{2});
+  attempt->remove.push_back(ListenerId{1});
+  notify_mailbox();
+  step();
+  ASSERT_EQ(attempt->workers[0].state, ReloadState::Ready);
+  ASSERT_EQ(staged().size(), 1U);
+  const auto reserved = staged().front();
+  ASSERT_NE(reserved.index, accept_tag.handle().index);
+
+  ring->complete(accept_tag, -EMFILE);
+  tick_without_mailbox();
+  step();
+  const auto *rearmed = get_listener(accept_tag.handle());
+  ASSERT_NE(rearmed, nullptr);
+  EXPECT_TRUE(rearmed->accept_armed);
+  EXPECT_EQ(queued(OpKind::Accept, listener).tag.raw, accept_tag.raw);
+  EXPECT_EQ(staged().front().gen, reserved.gen);
+  attempt->decision = ReloadDecision::Aborted;
+  tick_without_mailbox();
+  step();
+  EXPECT_EQ(attempt->workers[0].state, ReloadState::Aborted);
+  EXPECT_EQ(get_listener(reserved), nullptr);
+  const auto *kept = get_listener(accept_tag.handle());
+  ASSERT_NE(kept, nullptr);
+  EXPECT_TRUE(kept->accept_armed);
+}
+
+TEST_F(M504Listener, AbortedReservationsDoNotTouchTheNextAttempt) {
+  auto config = copy_snapshot();
+  config->generation = 1;
+  auto &spec = config->listeners.emplace_back();
+  spec.id = ListenerId{3};
+  auto aborted = prepare_reload(config, 2);
+  aborted->add.push_back(spec.id);
+  notify_mailbox();
+  step();
+  ASSERT_EQ(staged().size(), 1U);
+  const auto reserved = staged().front();
+  aborted->decision = ReloadDecision::Aborted;
+  tick_without_mailbox();
+  step();
+  EXPECT_EQ(aborted->workers[0].state, ReloadState::Aborted);
+  ASSERT_FALSE(mailbox.reload());
+  EXPECT_EQ(get_listener(reserved), nullptr);
+
+  auto next = prepare_reload(config);
+  next->add.push_back(spec.id);
+  mailbox.release_reload(aborted.get());
+  notify_mailbox();
+  step();
+  ASSERT_EQ(staged().size(), 1U);
+  EXPECT_EQ(staged().front().index, reserved.index);
+  EXPECT_NE(staged().front().gen, reserved.gen);
+  EXPECT_EQ(next->workers[0].state, ReloadState::Ready);
+  next->decision = ReloadDecision::Aborted;
+  tick_without_mailbox();
+  step();
+}
+
+TEST_F(M504Listener, CancelCompletionAloneDoesNotMakeRetiringSlotAvailable) {
+  const auto retiring = add_fake_listener(
+      ListenerId{1}, FdOwner(::dup(mailbox.event_fd())), true);
+  ASSERT_TRUE(retiring.valid());
+  const auto *slot = get_listener(retiring);
+  ASSERT_NE(slot, nullptr);
+  const int fd = slot->fd.get();
+  const auto target = queued(OpKind::Accept, fd).tag;
+  for (uint32_t i = 2; i <= listener_capacity(); ++i) {
+    ASSERT_TRUE(add_fake_listener(ListenerId{i}, FdOwner{}, false).valid());
+  }
+  // Request retirement through the real transaction (no new fd required).
+  auto removal = copy_snapshot();
+  removal->generation = 1;
+  auto retire = prepare_reload(removal);
+  retire->remove.push_back(ListenerId{1});
+  notify_mailbox();
+  step();
+  retire->decision = ReloadDecision::Committed;
+  tick_without_mailbox();
+  step();
+  const auto cancel = queued(OpKind::Cancel, fd).tag;
+  ring->complete(cancel, 0);
+  step();
+  ASSERT_NE(get_listener(retiring), nullptr);
+
+  auto addition = copy_snapshot();
+  addition->generation = 2;
+  addition->listeners.emplace_back().id = ListenerId{listener_capacity() + 1};
+  auto attempt = prepare_reload(addition);
+  attempt->add.push_back(addition->listeners.front().id);
+  notify_mailbox();
+  step();
+  EXPECT_EQ(attempt->workers[0].state, ReloadState::Rejected);
+  ASSERT_NE(get_listener(retiring), nullptr);
+  attempt->decision = ReloadDecision::Aborted;
+  const int late = ::dup(mailbox.event_fd());
+  ASSERT_GE(late, 0);
+  ring->complete(target, late, IORING_CQE_F_MORE);
+  step();
+  EXPECT_EQ(fcntl(late, F_GETFD), -1);
+  ASSERT_NE(get_listener(retiring), nullptr);
+  ring->complete(target, -ECANCELED);
+  step();
+  EXPECT_EQ(get_listener(retiring), nullptr);
+}
 
 TEST_F(M503Listener, FullPoolReplacesListenerWithNoOutstandingOperations) {
   const ListenerId old_id{1};

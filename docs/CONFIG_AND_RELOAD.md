@@ -94,33 +94,18 @@ The startup rules above describe the implemented capacity calculation. M5.09 mus
 | ------------------------------------------------ | ---------- | -------------------------------------------------------------------------------------------------------------- |
 | `[limits]`                                       | yes        | Takes effect for new timers/requests; running timers keep their deadline                                       |
 | `[[listener]]` add                               | yes        | New `SO_REUSEPORT` sockets, one per worker, bound on the control thread                                        |
-| `[[listener]]` remove                            | yes        | Stop accepting, cancel the multishot accept, close the socket; existing connections continue until they finish |
+| `[[listener]]` remove                            | yes        | Stop accepting, cancel any outstanding accept, close the socket; existing connections continue until they finish |
 | `[[listener]]` change of `name` **or** `address` | yes        | Treated as remove + add (a new `ListenerId`)                                                                   |
 | `[runtime]`                                      | **no**     | A reload whose `[runtime]` differs is **rejected** with "restart required"; the old config keeps running       |
 
 ## 3. The reload protocol
 
-Triggers: `SIGHUP` to `coringd`, or `coringctl reload`. Both call
-`Daemon::reload()` → `ConfigManager::apply()` (serialised by a mutex).
+SIGHUP and `coringctl reload` both call `Daemon::reload()`. The config manager serializes reading the file and preparing the candidate with other control mutations.
 
-```mermaid
-sequenceDiagram
-  participant C as control thread (ConfigManager)
-  participant W as worker i (xN)
-  C->>C: 1. parse + validate (nothing touched on error)
-  C->>C: 2. reject [runtime] changes
-  C->>C: 3. assign ListenerIds (same name+address ⇒ same id)
-  C->>C: 4. diff vs current snapshot
-  C->>C: 5. bind NEW listener sockets, one per worker (can fail here)
-  C->>W: 6. post ApplyConfig{snapshot, add fds, remove ids, ack}
-  W->>W: swap snapshot ptr, arm accepts on new fds, cancel removed
-  W->>W: drop own snapshot reference
-  W-->>C: ack.complete(ok)
-  C->>C: 7. wait for all acks (reload_ack_timeout_ms)
-  C->>C: 8. record publication and ACK outcome, run available retirement
-```
-
-The sequence above describes current mechanics. The named regression tests below cover specific success and failure paths.
+1. Control checks the protected FD budget before opening the config file, then validates and diffs the candidate. A second check covers prepared sockets, static roots and transient TLS inputs. The budget adds enforced ceilings for concurrent service to the stable FD inventory, including old and retiring owners. It assumes a stable process limit and covers Coring's own FD producers. External FD allocation or limit changes and system-wide ENFILE remain outside this process-local guarantee.
+2. Control prepares resources and claims the fixed reload lanes. Each worker reserves concrete free listener handles and validates reuse and retirement overlap before reporting Ready. Active and draining slots count toward capacity. On Abort, workers release staged handles and control closes candidate sockets. Kept listeners and ticket eligibility are preserved.
+3. Control listens on prepared sockets and irreversibly publishes Commit after all workers are Ready. A disjoint new endpoint may complete TCP connects before Commit. Its worker accepts start after installation. After Commit, workers asynchronously withdraw old ticket keys while continuing to serve. Installation waits for every participant to withdraw or stop, then consumes the reserved handles and FD owners without new resource acquisition. Accept arming can continue after installation if the SQ is full.
+4. Workers process their current CQ batch before applying locally and release their lane before the terminal acknowledgement. Full ACK requires every worker to report Applied. Control retains the handoff owners through terminal cleanup, including after an ACK timeout.
 
 ### Guarantees (and the tests that check them)
 
@@ -138,27 +123,16 @@ The sequence above describes current mechanics. The named regression tests below
   one reaches its mailbox event; for a short window worker A may serve the new
   config while worker B still serves the old one. `reload` returns `acked=true`
   once every worker has applied it.
-- **Ack timeout.** If a worker does not ack within `reload_ack_timeout_ms`
-  (a stalled loop), `apply()` still publishes the new snapshot on the control
-  side and reports `acked=false`; the stalled worker converges when it next
-  runs. Control releases its old snapshot reference even if another worker still holds one. The last release can therefore occur on that worker. M5.14 must guarantee bounded control-side retirement.
-- **Partial worker failure.** The only worker-side failure is the per-worker
-  listener-pool limit (1024). It is reported via `ReloadAck::failures()` and the
-  reload returns an error even though other workers applied the change. Treat
-  as a bug/limit breach; the status line shows the running generation.
+- **Ack timeout.** Commit remains published and reload reports `acked=false`. Status shows `reload=pending health=degraded` while the committed attempt awaits terminal outcomes. Further reloads are busy until cleanup. Late application by every worker clears pending. If a worker stops before installation, terminal cleanup leaves `reload=incomplete health=degraded` for the published generation without retaining the obsolete payload.
 - **Port 0.** For `address = ":0"` worker 0's socket is bound first and its
   resolved port is reused for the other workers, so all share one ephemeral
   port.
-- **Listener identity.** `ListenerId` is stable while `name` _and_ `address`
-  stay the same, so unchanged listeners keep their sockets and are never
-  closed/reopened by a reload (no accept-queue loss — the `SO_REUSEPORT`
-  hazard where closing a group member drops its queue is avoided by not
-  touching kept listeners).
-- **Shutdown during reload** is serialised through the same mutex.
+- **Listener identity.** An unchanged name and address keeps its logical ID. A compatible replacement can preserve the listening FD and handle while assigning a new logical ID. HTTP keep-alive requests resolve through the stable routing identity under the worker's applied generation. Access records retain the logical ID selected when the worker dispatches the accept CQE. A CQE processed before local apply sees the old ID, and a later CQE sees the new ID.
+- **Shutdown during reload.** A stop request can abort Prepare. After Commit, a stopping worker drains its installed generation and reports Stopped if it had yet to install the candidate.
 
 ### Transaction lifecycle
 
-**Target for M5.04/M5.14 and M6.01–M6.04.** M5 establishes enough reservation, worker handoff and retirement for TLS correctness on its own. M6 extends these guarantees to every component and to the public CLI. The current code can exhaust listener slots after publication, withdraw tickets during preparation, and release the last old snapshot on a worker after an ACK timeout. These are open differences from the target. [Current manager](../src/coring5/runtime/ConfigManager.cpp) · [Worker apply](../src/coring5/runtime/Worker.cpp)
+**Extended target for M5.14 and M6.01–M6.04.** The listener and FD transaction above is implemented. The following lifecycle extends it with transitive generation budgets, reclamation and richer administrative status.
 
 | Stage | Ownership and observable result |
 | --- | --- |
@@ -195,7 +169,7 @@ The M6.03 CLI contract requires a machine-readable outcome for each mutation. An
 
 ## 5. Prepared resources and M5 TLS
 
-Inbound HTTP/1 TLS is implemented. A listener selects a named certificate set, control prepares its default and SNI contexts, and the worker pins the resources used by the handshake. Current session tickets rotate periodically and all successful TLS reloads invalidate prior tickets. The current withdrawal path can temporarily pause ticket use if preparation times out. Verified outbound HTTP/1 TLS and policy-aware reuse remain M5-E work. [Current configuration and commands](../CORING5_GUIDE.md#tls-status)
+Inbound HTTP/1 TLS is implemented. A listener selects a named certificate set, control prepares its default and SNI contexts, and the worker pins the resources used by the handshake. Current session tickets rotate periodically and all successful TLS reloads invalidate prior tickets. Workers withdraw old ticket keys asynchronously only after Commit. A failed Prepare leaves ticket eligibility intact. Verified outbound HTTP/1 TLS and policy-aware reuse remain M5-E work. [Current configuration and commands](../CORING5_GUIDE.md#tls-status)
 
 ### Ticket invalidation and migration
 

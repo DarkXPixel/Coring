@@ -163,6 +163,9 @@ Result<> start_openssl(const OpenSslLimits &limits) noexcept {
     }
     OpenSslCall call;
     // Prepare the process-wide RNG state on the control thread first.
+    // The fallback opens one entropy device at a time. Keep that FD
+    // transient so reload can budget the concurrent stock-backend calls.
+    RAND_keep_random_devices_open(0);
     if (!prepare_rng()) {
       return call.failure();
     }

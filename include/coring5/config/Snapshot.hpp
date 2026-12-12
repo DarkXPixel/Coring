@@ -125,10 +125,11 @@ struct ListenerSpec {
   // max_connections_per_worker budget. The pool of a protocol is the sum over
   // its listeners unless [runtime.pools] overrides it.
   uint32_t max_connections{0};
-  std::string route;        // route-set name (M4)
-  std::string upstream;     // upstream name (M3)
-  UpstreamId upstream_id{}; // resolved from `upstream` by ConfigManager
-  std::string tls;          // certificate set name (M5)
+  std::string route;          // route-set name (M4)
+  std::string upstream;       // upstream name (M3)
+  UpstreamId upstream_id{};   // resolved from `upstream` by ConfigManager
+  std::string tls;            // certificate set name (M5)
+  ListenerId connection_id{}; // preserves HTTP routing across socket reuse
 };
 
 struct CertificateFiles {
@@ -179,6 +180,18 @@ struct ConfigSnapshot {
     }
     return nullptr;
   }
+  [[nodiscard]] const ListenerSpec *
+  find_connection_listener(ListenerId id) const noexcept {
+    for (const auto &listener : listeners) {
+      const auto key =
+          listener.connection_id.value ? listener.connection_id : listener.id;
+      if (key == id) {
+        return &listener;
+      }
+    }
+    return nullptr;
+  }
+
   [[nodiscard]] const UpstreamSpec *
   find_upstream(UpstreamId id) const noexcept {
     for (const auto &u : upstreams) {

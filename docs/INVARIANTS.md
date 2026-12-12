@@ -4,7 +4,7 @@
 - I2: count EVERY CQE-producing submission at queue time via `counted(queued)`; cancel SQEs, linked timeouts (2), SEND_ZC (result and any advertised NOTIF) count; multishot drops on CQE without `F_MORE`; unqueued -> not counted -> shed.
 - I3: close = Closing -> counted `cancel_fd` (SQ full: `shutdown(2)`) -> wait `inflight==0` -> close fd -> Closed -> Worker reaps after CQE batch; no `on_cqe` in Closing.
 - I4: `HandlePool` `{index, gen32}`, gen 0 invalid; `OpTag` gen:32|index:20|kind:5|pool:4|aux:3; `stale_events` must be 0 for own ops; stale peer links are normal.
-- I5 requires infallible worker apply. M5.04 addresses the current post-publication listener allocation.
+- I5 requires infallible worker apply. M5.04 reserves listener handles, FDs and delivery lanes before Commit.
 - I6: every byte stream has a bounded queue with high/low watermarks.
 - I7: no data-path heap allocation; shed load (`conns_rejected`); fail-stop only for unrecoverable process faults.
 - I8: connections store ids (`ListenerId`, `UpstreamId`), never snapshot pointers; worker drops snapshot ref before `ack`.
@@ -28,7 +28,7 @@ is enforced in code, and how it is tested.
 | I2  | Every SQE is counted in-flight at prep time; only a CQE without `F_MORE` decrements                   | `ConnCore::counted()`, `Ring::prep` returns `bool`; `assert` in `ConnCore::begin_cqe`                                                   |
 | I3  | fd closed / slot freed only when `Closing && inflight == 0`                                           | `ConnCore::finish()`, `Worker::reap_closed()`                                                                                           |
 | I4  | `user_data = gen:32 \| index:20 \| kind:5 \| pool:4 \| aux:3`, checked on every lookup; `stale_events == 0` | `OpTag`, `HandlePool::get`, `WorkerMetrics::stale_events` asserted in tests                                                             |
-| I5  | Applying config on a worker is infallible                                                             | Target I5. M5.04 must remove post-publication listener allocation                                                       |
+| I5  | Applying config on a worker is infallible                                                             | M5.04 installs prepared listener resources after Commit                                                       |
 | I6  | Every byte stream has a bounded queue with watermarks                                                 | `limits.queue_*_watermark`; relay design in ARCHITECTURE §7 (M3)                                                                        |
 | I7  | No heap allocation on the data path; shed load, never `terminate()`                                   | Fixed-capacity pools, `conns_rejected`, SQ-full handling                                                                                |
 | I8  | Connections store stable ids, never pointers into a snapshot; old snapshots die on the control thread | Stable IDs are implemented. M5.14 must cover final ownership after an ACK timeout                                                                   |
@@ -96,7 +96,7 @@ Equivalent completion and timer orderings must produce the same logical outcome.
 
 | Ring operation | Owner and referenced fd or memory | Completion and safe release | FakeRing representation and coverage |
 | --- | --- | --- | --- |
-| `accept_multishot` | Listener slot pins listening fd. Successful CQE transfers a new fd | Accounting ends at the CQE without `F_MORE`. Close late accepted fds while removing or draining. Preserve the listener fd through its own cancel CQE and reap after the batch | Multishot Accept with listening fd. `M503Http1.HardStopKeepsStageAndFdUntilTerminalAndRetriesUnregister`, Echo and Reload real-ring suites |
+| `accept_once` | One worker-local credit per listener pins the listening FD from SQE queue through target CQE | Transfer or close the accepted FD before returning the credit. Cancel completion retires its own pin. Reap the listener after the batch once both pins are gone | `M504Listener.OneShotCreditSurvivesCancelUntilLateSuccessfulAccept`, Echo and Reload real-ring suites |
 | `poll_disconnect`, `poll_multishot` | Connection pins downstream fd. Worker pins mailbox poll and WorkerGroup holds the eventfd through join | Disconnect is single-shot. Mailbox poll ends without `F_MORE`. Wait for its own cancel too | Disconnect and multishot Mailbox with fd. `AdapterIo.DisconnectDuringLinkedDialWaitsForBothCompletions`, `M503Startup`, `WorkerRingTest` |
 | `recv`, `recv_provided`, `recv_multishot_provided` | ProxyResponder pins writable stage for ordinary upstream receive. Endpoint pins fd. Provided receives borrow the worker buffer group | Single-shot ends on result. Multishot ends without `F_MORE`. Take and recycle each selected bid once, including a late CQE with no protocol callback | Recv records destination or group and shot mode. `AdapterIo.UpstreamTimeoutWithReceiveInFlightReturns504`, `M503Relay`, `M503Tls`, `M503Ring` |
 | `send`, `send_zc` | Endpoint pins fd and exact byte range. Echo retains its receive lease, L4 its head chunk, HTTP/1 its output stage, proxy its TX stage and TLS its per-session wire storage | A conventional result ends the pin. A ZC result advertising `F_MORE` retains the range through `F_NOTIF`. A ZC result without `F_MORE` is terminal. Short send progress is applied once | Send or SendZc records span. `WorkerRingTest.GracefulDrainFinishesShortSend`, `M503Http1`, `M503Relay`, `M503Tls`, `M503Ring` |
@@ -110,7 +110,7 @@ Plain connect, SEND_ZC and provided multishot receive are raw-ring capabilities 
 
 Upstream dials use absolute monotonic LINK_TIMEOUTs for their per-attempt slices. A worker-local TimerWheel node enforces the overall budget independently of SQ space or link formation. Reaping observes the dial deadline at the iteration's monotonic sample. A success observed at or after its slice expires is discarded. A timer reporting expiry takes precedence over a successful connect. Normal link cancellation is resolved with the connect result. A timeout setup error aborts the dial and uses normal cancel/close ownership rules. The overall wheel deadline is rounded up to a tick and handled on worker progress, including SQ-full iterations. Expiry starts cancellation and retains all fd, address, timeout and slot pins through terminal CQEs.
 
-During final drain, stop tick and mailbox rearming. Submit and retire their cancels and consume their target CQEs. The cancellation queues use one embedded node per owner. Each iteration visits at most 32 listener entries and 32 connection entries, rotates unresolved entries to the tail, and unlinks an entry before its owner can be reused. Listener and connection slots reap after the CQ batch. Mailbox apply reclaims removed listeners with zero pins at this boundary before adding any replacements. A listener with a pending accept or cancel stays live. Reservation and transactional reload across workers remain M5.04 work.
+During final drain, stop tick and mailbox rearming. Submit and retire their cancels and consume their target CQEs. The cancellation queues use one embedded node per owner. Each iteration visits at most 32 listener entries and 32 connection entries, rotates unresolved entries to the tail, and unlinks an entry before its owner can be reused. Listener and connection slots reap after the CQ batch. A listener with a pending accept or cancel stays live and occupies its slot during reload preparation. Removed listeners reap when their pins retire, and Commit installs only into slots reserved during Prepare.
 
 The transport check covers unconsumed SQ entries, visible CQ entries, CQ overflow backlog, and known defensive NOPs. Empty SQ means the kernel consumed the published entries. Empty CQ means no entries are currently visible to reap. In either mode a request can still hold a kernel reference. With DEFER_TASKRUN, completion work can wait for `io_uring_enter(GETEVENTS)`. The fallback has regular task-work delivery and can still have outstanding requests. On Linux 6.1 the SQ task-work hint is conditional on `IORING_SETUP_TASKRUN_FLAG`, which Coring does not request. Neither the hint nor its absence is an ownership proof. Wait and no-wait service enters drive event delivery while owner pins are held. [Linux 6.1 task work](https://github.com/torvalds/linux/blob/v6.1/io_uring/io_uring.c#L1041-L1090) · [Setup flags](https://man7.org/linux/man-pages/man2/io_uring_setup.2.html) · [liburing 2.15 enter paths](https://github.com/axboe/liburing/blob/liburing-2.15/src/queue.c)
 
@@ -147,7 +147,7 @@ Tests/CI must assert `stale_events == 0` (integration tests do).
 
 ## I5 — Infallible apply
 
-I5 is the required commit contract. Control prepares snapshots and sockets today, but worker apply can still exhaust listener slots after snapshot replacement. M5.04 reserves slots, commands and capacity for old and new listeners before publication. M5.14 preserves ownership until safe retirement. [Transaction contract](CONFIG_AND_RELOAD.md#transaction-lifecycle)
+Control prepares snapshots and sockets and workers reserve actual listener handles before Commit. Each worker consumes its reserved resources during installation. A full SQ defers accept arming while the installed slot retains its FD. M5.14 extends accounting and retirement to transitively retained resources. [Transaction contract](CONFIG_AND_RELOAD.md#transaction-lifecycle)
 
 ## I6 — Bounded queues
 
@@ -168,7 +168,7 @@ cannot grow without limit.
 
 - Connections keep `ListenerId`/`RouteBinding`/`UpstreamId`, and look things up
   per request, so keep-alive connections see new config on their next request.
-- A worker hands off its old snapshot before ACK. Active work pins only the prepared resources it needs. Current ACK timeout handling cannot guarantee which thread releases the last old reference. M5.14 retains a control owner through worker handoff, outstanding pins and I/O quiescence. Expensive destruction occurs on control.
+- A worker hands off its old snapshot before ACK. Active work pins only the prepared resources it needs. Control retains the handoff owner through terminal acknowledgement even after ACK timeout. M5.14 extends control-side retirement to outstanding transitive pins and I/O quiescence.
 
 ## I9 — Deadlines
 

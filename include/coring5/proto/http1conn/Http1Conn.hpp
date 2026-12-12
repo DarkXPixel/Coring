@@ -61,6 +61,7 @@ private:
 
   IoContext *context_{nullptr};
   ListenerId listener_{};
+  ListenerId routing_listener_{};
   // Own only the selected immutable bytes, including across a snapshot reload.
   std::shared_ptr<const std::string> response_text_;
   ResponseField location_{};

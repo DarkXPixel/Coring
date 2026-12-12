@@ -31,7 +31,10 @@ public:
   [[nodiscard]] std::expected<bool, std::string> rotate_tickets();
   [[nodiscard]] std::string stats() const;
   [[nodiscard]] std::string status() const;
-  void request_stop() noexcept { stop_requested_.store(true); }
+  void request_stop() noexcept {
+    workers_.request_stop();
+    stop_requested_.store(true);
+  }
   [[nodiscard]] bool stop_requested() const noexcept {
     return stop_requested_.load();
   }
