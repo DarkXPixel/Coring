@@ -15,6 +15,8 @@ public:
   void park(BackendRef backend, TimePoint expires, FdOwner fd) noexcept;
   void expire(const UpstreamPool &pool, TimePoint now) noexcept;
   void stop() noexcept;
+  [[nodiscard]] uint32_t live() const noexcept { return live_; }
+  static constexpr std::size_t kPerBackend = 4;
 
 private:
   struct Entry {
@@ -23,7 +25,7 @@ private:
     FdOwner fd;
   };
 
-  static constexpr std::size_t kPerBackend = 4;
+  uint32_t live_{};
   std::array<Entry, kCapacity> entries_{};
   bool running_{true};
 };

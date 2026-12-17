@@ -27,6 +27,9 @@ public:
   void set_limits(StreamLimits limits) noexcept { limits_ = limits; }
   // Full => invalid handle (the ingress answers 503 itself).
   [[nodiscard]] Handle open(SideRef ingress, RequestMeta meta) noexcept;
+  [[nodiscard]] Handle open(SideRef ingress, RequestMeta meta,
+                            StreamLimits limits) noexcept;
+  [[nodiscard]] uint32_t capacity() const noexcept { return pool_.capacity(); }
   // nullptr if stale/invalid.
   [[nodiscard]] Exchange *get(Handle h) noexcept { return pool_.get(h); }
   [[nodiscard]] bool has_ready() const noexcept { return !ready_.empty(); }

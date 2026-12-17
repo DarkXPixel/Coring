@@ -9,9 +9,17 @@ namespace {
 constexpr std::size_t kControlBytes = 16U * 1024U * 1024U;
 constexpr std::size_t kWorkerOverhead = 2U * 1024U * 1024U;
 constexpr std::size_t kSessionBytes = 256U * 1024U;
-constexpr std::size_t kMaxGenerations = 4;
 
 } // namespace
+
+OpenSslLimits tls_arena_limits(std::size_t workers, uint32_t slots) noexcept {
+  return {.control_bytes = kControlBytes,
+          .worker_bytes =
+              slots == 0 ? 0 : kWorkerOverhead + slots * kSessionBytes,
+          .session_bytes = slots == 0 ? 0 : kSessionBytes,
+          .workers = workers,
+          .sessions_per_worker = slots};
+}
 
 std::expected<OpenSslControlScope, std::string>
 start_tls_preparation(std::size_t workers, uint32_t slots) {
@@ -25,12 +33,7 @@ start_tls_preparation(std::size_t workers, uint32_t slots) {
     }
     return std::move(*ready);
   }
-  const OpenSslLimits limits{
-      .control_bytes = kControlBytes,
-      .worker_bytes = slots == 0 ? 0 : kWorkerOverhead + slots * kSessionBytes,
-      .session_bytes = slots == 0 ? 0 : kSessionBytes,
-      .workers = workers,
-      .sessions_per_worker = slots};
+  const auto limits = tls_arena_limits(workers, slots);
   auto started = OpenSslControlScope::start(limits);
   if (!started) {
     return std::unexpected(std::format("cannot initialize OpenSSL arenas ({})",
@@ -83,8 +86,9 @@ std::expected<std::shared_ptr<const PreparedTls>, std::string>
 TlsGenerations::prepare(std::span<const CertificateSetSpec> specs) {
   collect();
   if (!specs.empty() && generations_.size() >= kMaxGenerations) {
-    return std::unexpected(std::format(
-        "all {} TLS certificate generations are in use", kMaxGenerations));
+    return std::unexpected(
+        std::format("TLS catalogue requested=1 retained={} capacity={}",
+                    generations_.size(), kMaxGenerations));
   }
   // Reopen the PEM files even if the TOML metadata matches the current config.
   return prepare_certificates(specs);
@@ -117,6 +121,14 @@ void TlsGenerations::collect() {
                   [](const auto &set) { return set.use_count() == 1; });
     return generation.sets.empty();
   });
+}
+
+std::size_t TlsGenerations::retained_sets() const noexcept {
+  std::size_t sets = 0;
+  for (const auto &generation : generations_) {
+    sets += generation.sets.size();
+  }
+  return sets;
 }
 
 void TlsGenerations::clear() {

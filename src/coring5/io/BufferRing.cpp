@@ -1,4 +1,5 @@
 #include "coring5/io/BufferRing.hpp"
+#include "coring5/base/Capacity.hpp"
 #include "coring5/io/FailStop.hpp"
 
 #include <bit>
@@ -10,7 +11,7 @@ Result<std::unique_ptr<BufferRing>> BufferRing::create(Ring &ring,
                                                        uint16_t bgid,
                                                        uint32_t count,
                                                        uint32_t buf_size) {
-  if (!std::has_single_bit(count) || count < 2 || count > 32768 ||
+  if (!std::has_single_bit(count) || count < 2 || count > kMaxProvidedBuffers ||
       buf_size == 0) {
     return unexpected_error(Errc::InvalidArgument);
   }

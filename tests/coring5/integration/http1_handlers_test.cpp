@@ -160,3 +160,41 @@ TEST_F(M503Http1Real, ForcedShutdownClosesActiveStaticResponse) {
   EXPECT_EQ(backend.sum(&WorkerMetrics::stale_events), 0U);
   EXPECT_FALSE(Client(backend.port()).connected());
 }
+
+TEST_F(Http1Handlers, AccessLogFixedWidthFieldsUseEveryPayloadByte) {
+  CORING5_REQUIRE_RING();
+  auto listener = create_tcp_listener(*Endpoint::parse("127.0.0.1:0"),
+                                      ListenOptions{.reuse_port = false});
+  ASSERT_TRUE(listener);
+  const auto port = local_endpoint(listener->get())->port();
+  listener->reset();
+  auto config = site("action='respond', body='ok'");
+  config.replace(config.find(":0"), 2, ":" + std::to_string(port));
+  const auto path = (dir / "site.toml").string();
+  const auto sink = (dir / "fields.log").string();
+  std::ofstream(path) << config << "\n[access_log]\npath='" << sink << "'\n";
+  Daemon daemon(
+      {.config_path = path, .control_socket = (dir / "ctl").string()});
+  ASSERT_TRUE(daemon.start());
+  for (unsigned n : {7U, 8U, 9U}) {
+    Client c(port);
+    const auto method = std::string(n, 'Z');
+    const auto target = "/asset/" + std::string(81 + n, 'a');
+    ASSERT_TRUE(
+        c.send_all(method + " " + target +
+                   " HTTP/1.1\r\nHost: site\r\nConnection: close\r\n\r\n"));
+    EXPECT_TRUE(c.recv_n(4096).starts_with("HTTP/1.1 200"));
+    EXPECT_TRUE(c.wait_eof());
+  }
+  ASSERT_TRUE(daemon.stop());
+  std::ifstream log(sink);
+  std::string row;
+  for (unsigned n : {7U, 8U, 9U}) {
+    ASSERT_TRUE(std::getline(log, row));
+    const auto copied = std::min(n, 8U);
+    EXPECT_TRUE(row.ends_with("\t" + std::string(copied, 'Z') + "\t/asset/" +
+                              std::string(81 + copied, 'a')))
+        << row;
+  }
+  EXPECT_FALSE(std::getline(log, row));
+}

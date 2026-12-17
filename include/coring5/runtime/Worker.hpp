@@ -34,7 +34,6 @@
 namespace Coring5 {
 
 // Each occupied listener slot can hold one outstanding accept FD credit.
-inline constexpr uint32_t kMaxListenersPerWorker = 1024;
 
 class OpenSslCertificateSet;
 
@@ -127,6 +126,7 @@ private:
   void reap_closed();
   void retire_tls_if_idle();
   void publish_pool_gauges();
+  void publish_capacity();
   void check_shutdown_progress();
   [[noreturn]] void fail_stop(const char *predicate,
                               Error error) const noexcept;
@@ -162,6 +162,7 @@ private:
 #ifdef CORING5_FAKE_RING
   std::vector<Message> inbox_;
 #endif
+  uint32_t retiring_listeners_{};
   std::vector<Handle> staged_listeners_;
   std::vector<Handle> closed_listeners_;
   IoRecoveryDeadline recovery_deadline_;

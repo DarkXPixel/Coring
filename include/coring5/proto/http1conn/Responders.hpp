@@ -58,8 +58,8 @@ private:
 
 class ProxyResponder {
 public:
-  ProxyResponder(IoContext &ctx, UpstreamId id)
-      : proxy_(id), limits_(*ctx.limits), tx_(*ctx.stage), head_(*ctx.stage),
+  ProxyResponder(IoContext &ctx, UpstreamId id, const Limits &limits)
+      : proxy_(id), limits_(limits), tx_(*ctx.stage), head_(*ctx.stage),
         body_(*ctx.chunks), decoder_(limits_) {}
   void start(IoContext &, ConnCore &, Exchange &, const Http1::RequestHead &,
              bool tls);

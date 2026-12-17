@@ -406,3 +406,39 @@ TEST(Http1Conn, SqFullOnRecvShedsConnection) {
   h.reap_closed();
   h.expect_clean_end();
 }
+
+TEST(Http1Conn, ReloadAtPartialHeadAndBufferedPipelineBoundary) {
+  ConnHarness h;
+  h.limits_.max_headers = 2;
+  h.limits_.queue_high_watermark = 128;
+  h.limits_.queue_low_watermark = 32;
+  feed(h, "GET /a HTTP/1.1\r\nHost: a\r\n");
+  const auto deadline = h.session().deadline();
+  h.limits_.max_headers = 1;
+  h.limits_.queue_high_watermark = 64;
+  h.limits_.queue_low_watermark = 16;
+  h.limits_.header_timeout = Millis{50000};
+  feed(h, "X-");
+  EXPECT_EQ(h.session().deadline().epoch, deadline.epoch);
+  EXPECT_EQ(h.session().deadline().after, deadline.after);
+  feed(h, "Test: x\r\n\r\n" + req("GET", "/b", "X-Test: x\r\n"));
+  EXPECT_EQ(h.session().request_limits().max_headers, 2U);
+  const auto out = drain_sends(h);
+  ASSERT_NE(out.find("HTTP/1.1 501"), out.npos);
+  EXPECT_NE(out.find("HTTP/1.1 431"), out.npos);
+  EXPECT_EQ(h.session().served(), 1U);
+}
+
+TEST(Http1Conn, ReloadLowerRequestCountClosesBeforeBufferedNextRequest) {
+  ConnHarness h;
+  h.limits_.max_requests = 0;
+  feed(h, req("GET", "/a") + req("GET", "/b"));
+  h.limits_.max_requests = 1;
+  const auto out = drain_sends(h);
+  ASSERT_NE(out.find("HTTP/1.1 501"), out.npos);
+  EXPECT_EQ(out.find("HTTP/1.1 501", out.find("HTTP/1.1 501") + 1), out.npos);
+  EXPECT_EQ(h.session().served(), 1U);
+  EXPECT_TRUE(h.closing());
+  EXPECT_EQ(Http1::count_request(UINT32_MAX - 1), UINT32_MAX);
+  EXPECT_EQ(Http1::count_request(UINT32_MAX), UINT32_MAX);
+}

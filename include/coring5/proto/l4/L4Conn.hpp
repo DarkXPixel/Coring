@@ -67,8 +67,7 @@ private:
   // One direction: dir 0 = client -> upstream, dir 1 = upstream -> client.
   struct Dir {
     ChunkQueue q;
-    TimePoint
-        progress_at{}; // when the sink last progressed / queue became non-empty
+    TimePoint stall_deadline{}; // valid while the queue is nonempty
     bool recv_inflight{false};
     bool send_inflight{false};
     bool paused{false};     // recv not re-armed because of a watermark
@@ -93,7 +92,7 @@ private:
   void maybe_resume(IoContext &ctx, unsigned d);
   void check_drain(IoContext &ctx);
   void check_both_done(IoContext &ctx);
-  [[nodiscard]] TimePoint deadline(const IoContext &ctx) const noexcept;
+  [[nodiscard]] TimePoint deadline() const noexcept;
   void rearm_timer(IoContext &ctx);
 
   [[nodiscard]] int src_fd(unsigned d) const noexcept {
@@ -106,7 +105,8 @@ private:
   Dir dir_[2];
   UpstreamDialer dialer_;
   BackendLease backend_; // held for the whole relay (least-connections count)
-  TimePoint last_activity_{};
+  TimePoint idle_deadline_{};
+  TimePoint retry_at_{};
   ChunkPool *chunks_{nullptr};
   Phase phase_{Phase::Connecting};
 };

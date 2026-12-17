@@ -21,7 +21,7 @@
 //   send side   next_send()          contiguous bytes to send (empty: nothing).
 //               on_sent(n)           n bytes were sent (short sends allowed).
 //   lifecycle   on_deadline(kind), on_drain(), release()
-// Reloaded limits: refresh_limits() between requests (see below).
+// Copies the current policy when a request starts, including staged input.
 // After EVERY call check: next_send(), prepare_recv(), should_close(),
 // deadline() (re-arm when `epoch` changed).
 //
@@ -119,6 +119,10 @@ struct RequestOutcome {
 // rejected before an Exchange opens. Both borrow the input of this call.
 // on_begin/on_complete bracket each request attempt, including a partial
 // head abandoned at teardown. Pipelined attempts are observed serially.
+[[nodiscard]] constexpr uint32_t count_request(uint32_t served) noexcept {
+  return served == UINT32_MAX ? served : served + 1;
+}
+
 struct RequestObserver {
   void *context{};
   void (*on_head)(void *, const RequestHead &) noexcept {};
@@ -127,6 +131,7 @@ struct RequestObserver {
   void (*on_complete)(void *, const RequestOutcome &) noexcept {};
   void (*on_trailers)(void *, uint32_t forwarded, uint32_t dropped,
                       bool rejected) noexcept {};
+  const Limits &(*current_limits)(void *) noexcept {};
 };
 
 class ServerSession {
@@ -159,11 +164,6 @@ public:
   // ---- lifecycle ---------------------------------------------------------
   void on_deadline(SessionDeadline kind) noexcept;
   void on_drain() noexcept;
-  // Adopts reloaded limits, but only BETWEEN requests (no exchange, nothing
-  // staged, rx Idle): an in-flight request keeps the limits it started with.
-  // Ignored if max_head_bytes + buffer_size no longer fits the stage chunk.
-  // Cheap (one compare); call before prepare_recv() on every step.
-  void refresh_limits(const Limits &l) noexcept;
   // Detaches the exchange and returns chunks. Idempotent; also in the dtor.
   void release() noexcept;
 
@@ -176,6 +176,9 @@ public:
   [[nodiscard]] const DeadlineSpec &deadline() const noexcept { return dl_; }
   [[nodiscard]] RxState rx() const noexcept { return rx_; }
   [[nodiscard]] TxState tx() const noexcept { return tx_; }
+  [[nodiscard]] const Limits &request_limits() const noexcept {
+    return limits_;
+  }
   [[nodiscard]] uint32_t served() const noexcept { return served_; }
   [[nodiscard]] uint32_t held_credit() const noexcept { return held_; }
   [[nodiscard]] uint32_t staged() const noexcept { return stage_len_; }

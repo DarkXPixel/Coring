@@ -19,6 +19,7 @@ FdOwner IdleUpstreams::take(BackendRef backend, TimePoint now) noexcept {
       continue;
     }
     auto fd = std::move(entry.fd);
+    --live_;
     if (entry.expires <= now) {
       continue;
     }
@@ -51,6 +52,7 @@ void IdleUpstreams::park(BackendRef backend, TimePoint expires,
   }
   if (free && matches < kPerBackend) {
     *free = {backend, expires, std::move(fd)};
+    ++live_;
   }
 }
 
@@ -58,12 +60,14 @@ void IdleUpstreams::expire(const UpstreamPool &pool, TimePoint now) noexcept {
   for (auto &entry : entries_) {
     if (entry.fd && (entry.expires <= now || !pool.endpoint(entry.backend))) {
       entry.fd.reset();
+      --live_;
     }
   }
 }
 
 void IdleUpstreams::stop() noexcept {
   running_ = false;
+  live_ = 0;
   for (auto &entry : entries_) {
     entry.fd.reset();
   }

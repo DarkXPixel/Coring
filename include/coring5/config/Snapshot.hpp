@@ -11,6 +11,7 @@
 // Connections must never keep pointers into a snapshot (invariant I8): they
 // keep ListenerId / ids and re-resolve per request.
 
+#include "coring5/base/Capacity.hpp"
 #include "coring5/base/Endpoint.hpp"
 #include "coring5/base/Types.hpp"
 #include "coring5/config/Routes.hpp"
@@ -33,8 +34,8 @@ struct RuntimeConfig {
   uint32_t max_connections_per_worker{10000}; // budget shared by all pools
   uint32_t buffer_count{1024};                // power of two
   uint32_t buffer_size{16384};
-  uint32_t ring_sq_entries{2048};
-  uint32_t ring_cq_entries{8192};
+  uint32_t ring_sq_entries{kDefaultRingSqEntries};
+  uint32_t ring_cq_entries{kDefaultRingCqEntries};
   // Per-worker memory for L4 relay queues (docs/ARCHITECTURE.md section 7).
   // Mapped lazily (pages are committed on first use); only allocated when an
   // l4 pool exists. Chunk size equals buffer_size.
@@ -44,7 +45,7 @@ struct RuntimeConfig {
   // must be >= that sum and <= 8 MiB. Restart-only (part of equality); every
   // load and reload is checked against the EFFECTIVE size below.
   uint32_t http1_stage_bytes{0};
-  static constexpr uint32_t kMaxTlsSessions = 64;
+  static constexpr uint32_t kMaxTlsSessions = kMaxTlsSlots;
   uint32_t tls_sessions_per_worker{0}; // fixed limit, reserved on enable
   // Effective stage size workers allocate. Computed by parse_config(); NOT part
   // of equality (auto mode follows the limits); like pool_capacity, the first

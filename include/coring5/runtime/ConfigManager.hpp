@@ -41,11 +41,25 @@ public:
   std::pair<std::shared_ptr<const ConfigSnapshot>, InstallationStatus>
   publication_status() const;
   void reap_reload();
+  [[nodiscard]] std::string limits();
   [[nodiscard]] const RuntimeConfig &runtime() const noexcept {
     return runtime_;
   }
 
 private:
+  friend class ConfigIdentifierTest;
+  struct FdBudget {
+    uint64_t soft{}, hard{}, observed{}, occupied{}, accept{}, serving{},
+        control{};
+    [[nodiscard]] uint64_t protected_total() const noexcept {
+      return occupied + accept + serving + control;
+    }
+    [[nodiscard]] uint64_t available() const noexcept {
+      return soft > protected_total() ? soft - protected_total() : 0;
+    }
+  };
+  [[nodiscard]] std::expected<FdBudget, std::string_view>
+  observe_fd_budget(uint64_t candidate_listeners, uint64_t max_observations);
   std::expected<ReloadReport, std::string> apply_locked(ParsedConfig parsed);
   std::expected<void, std::string>
   check_fd_budget(uint64_t candidate_fds, uint64_t candidate_listeners = 0);

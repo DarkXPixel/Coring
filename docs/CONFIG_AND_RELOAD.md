@@ -151,7 +151,7 @@ Healthy workers keep serving. A late ACK follows the normal commit-completion pa
 
 ## 4. Control protocol
 
-`coringctl [--socket PATH] ping|reload|stats|loop-histograms|status|shutdown`; one line in, one
+`coringctl [--socket PATH] ping|reload|stats|loop-histograms|status|limits|shutdown`; one line in, one
 response out; `ERR ...` responses give exit status 1.
 
 | Command    | Response                                                                                                     |
@@ -160,10 +160,11 @@ response out; `ERR ...` responses give exit status 1.
 | `status`   | `running workers=N generation=G listeners=L tls_generation=T certificate_sets=C`                                                                 |
 | `reload`   | `OK generation=G listeners_added=A removed=R limits_changed=B upstreams_changed=B routes_changed=B acked=B tls_generation=T` or `ERR <reason>` |
 | `loop-histograms` | Per-worker cumulative loop-work buckets for diagnostic deltas. |
+| `limits`   | Versioned limit inventory and live observations. See the [limits guide](../CORING5_GUIDE.md#limit-inventory-and-live-capacity). |
 | `stats`    | Prometheus-style text (see OPERATIONS.md)                                                                    |
 | `shutdown` | `OK shutting down`; daemon drains and exits 0                                                                |
 
-The socket uses mode 0660 and `SO_PEERCRED` authorization for the daemon's effective UID or root. Client I/O is bounded and nonblocking. A reload handler can still wait for ACK on the admin dispatch path. M6.03 adds distinct applied, PENDING, BUSY and rejected outcomes and responsive worker-level status. Scripts should distinguish the currently implemented `OK ... acked=false` from full ACK. [Current CLI](../src/coring5/apps/coringctl/main.cpp)
+The socket uses mode 0660 and `SO_PEERCRED` authorization for the daemon's effective UID or root. Client I/O is bounded and nonblocking. A CLI reload can block the synchronous dispatcher while serving workers continue processing traffic. During the block a daemon-side snapshot or busy response is unavailable until dispatch resumes. The limits client uses one monotonic 1000 ms budget through response EOF, including connect, request write and dispatch wait. Partial I/O and EINTR consume the same budget. Timeout reports an explicit error and exits nonzero. [M6.03](../TODO.md#m6-03) owns distinct applied, PENDING, BUSY and rejected outcomes and responsive worker-level status. Scripts should distinguish the currently implemented `OK ... acked=false` from full ACK. [Current CLI](../src/coring5/apps/coringctl/main.cpp)
 
 The M6.03 CLI contract requires a machine-readable outcome for each mutation. An applied result includes the generation and full ACK. `PENDING` includes that generation and lagging workers so the caller can poll `status`. `BUSY` identifies the transaction already in progress. A prepare error reports the validation or reservation reason and the still-serving generation. Preserve existing success and usage behavior for scripts and qualify distinct incomplete and error outcomes before publishing the CLI contract.
 

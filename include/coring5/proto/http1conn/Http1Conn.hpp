@@ -73,6 +73,7 @@ private:
   TlsTransportLease tls_;
   std::variant<std::monostate, FileResponder, ProxyResponder> adapter_;
   std::optional<Http1::ServerSession> s_; // destroyed before response storage
+  TimePoint http_deadline_{};
   uint32_t armed_epoch_{0};
   bool watching_disconnect_{};
   bool recv_inflight_{false};

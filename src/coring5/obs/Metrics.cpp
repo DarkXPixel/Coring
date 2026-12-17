@@ -4,6 +4,33 @@
 
 namespace Coring5 {
 
+void WorkerCapacityShard::publish(const WorkerCapacity &value) noexcept {
+  const auto words = std::bit_cast<Words>(value);
+  const uint64_t sequence = sequence_.load(std::memory_order_relaxed);
+  sequence_.store(sequence + 1);
+  for (std::size_t i = 0; i < words.size(); ++i) {
+    words_[i].store(words[i]);
+  }
+  sequence_.store(sequence + 2);
+}
+
+std::optional<WorkerCapacity> WorkerCapacityShard::read() const noexcept {
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    const uint64_t start = sequence_.load();
+    if (start == 0 || (start & 1U) != 0) {
+      continue;
+    }
+    Words words{};
+    for (std::size_t i = 0; i < words.size(); ++i) {
+      words[i] = words_[i].load();
+    }
+    if (start == sequence_.load()) {
+      return std::bit_cast<WorkerCapacity>(words);
+    }
+  }
+  return std::nullopt;
+}
+
 namespace {
 
 template <class F> uint64_t sum(std::span<const WorkerMetrics> s, F &&f) {

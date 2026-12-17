@@ -110,10 +110,13 @@ public:
   }
 
   void arm_timer(IoContext &ctx, DeadlineKind kind, Millis after) noexcept {
+    arm_timer_at(ctx, kind, ctx.now + after);
+  }
+  void arm_timer_at(IoContext &ctx, DeadlineKind kind, TimePoint at) noexcept {
     timer_.kind = kind;
     timer_.owner = self_.handle;
     timer_.pool = self_.pool;
-    ctx.timers.schedule(timer_, ctx.now + after);
+    ctx.timers.schedule(timer_, at);
   }
   bool counted_file_lookup(bool queued, OpKind kind) noexcept {
     if (queued) {

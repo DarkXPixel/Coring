@@ -22,9 +22,8 @@ constexpr OpTag mailbox_tag = OpTag::make(OpKind::Mailbox, 0, 0);
 constexpr OpTag tick_tag = OpTag::make(OpKind::Tick, 0, 0);
 
 bool pin_to_cpu(int cpu) {
-  constexpr std::size_t cpu_limit = 4096; // same as the config CPU ID limit
-  const auto size = CPU_ALLOC_SIZE(cpu_limit);
-  auto *set = CPU_ALLOC(cpu_limit);
+  const auto size = CPU_ALLOC_SIZE(kCpuIdCount);
+  auto *set = CPU_ALLOC(kCpuIdCount);
   if (!set) {
     return false;
   }
@@ -104,18 +103,28 @@ std::expected<void, std::string> BasicWorker<RingT, BufferRingT>::init() {
   auto ring = RingT::create(rc);
   if (!ring) {
     return std::unexpected(std::format(
-        "worker {}: io_uring setup failed ({}, errno {}). Blocked by seccomp "
-        "or "
-        "kernel.io_uring_disabled? Kernel >= 6.1 required.",
-        init_.id.value, to_string(ring.error().code), ring.error().sys));
+        "worker {}: io_uring setup failed for ring_sq_entries={} "
+        "ring_cq_entries={} ({}, errno {}). Kernel >= 6.1 required.",
+        init_.id.value, rc.sq_entries, rc.cq_entries,
+        to_string(ring.error().code), ring.error().sys));
   }
+#ifndef CORING5_FAKE_RING
+  if ((*ring)->raw()->sq.ring_entries != rc.sq_entries ||
+      (*ring)->raw()->cq.ring_entries != rc.cq_entries) {
+    return std::unexpected(
+        std::format("worker {}: kernel SQ/CQ size differs from requested {}/{}",
+                    init_.id.value, rc.sq_entries, rc.cq_entries));
+  }
+#endif
   ring_ = std::move(*ring);
 
   auto bufs = BufferRingT::create(*ring_, 0, init_.runtime.buffer_count,
                                  init_.runtime.buffer_size);
   if (!bufs) {
     return std::unexpected(std::format(
-        "worker {}: buffer ring failed ({}, errno {})", init_.id.value,
+        "worker {}: buffer ring failed for buffer_count={} buffer_size={} B "
+        "({}, errno {})",
+        init_.id.value, init_.runtime.buffer_count, init_.runtime.buffer_size,
         to_string(bufs.error().code), bufs.error().sys));
   }
   buffers_ = std::move(*bufs);
@@ -201,6 +210,7 @@ std::expected<void, std::string> BasicWorker<RingT, BufferRingT>::init() {
         "worker {}: cannot queue initial ring operations", init_.id.value));
   }
   set(init_.metrics->buffers_free, buffers_->free_count());
+  publish_capacity();
   return {};
 }
 
@@ -222,6 +232,7 @@ void BasicWorker<RingT, BufferRingT>::run() {
   if (!initialized_) {
     return;
   }
+  init_.metrics->worker_tid.store(::gettid());
   try {
     while (!done_) {
       run_once();
@@ -231,6 +242,7 @@ void BasicWorker<RingT, BufferRingT>::run() {
     // cannot be replayed and the owners must survive until process exit.
     fail_stop("serving_exception", Error{Errc::Internal});
   }
+  init_.metrics->worker_tid.store(0);
 }
 
 template <class RingT, class BufferRingT>
@@ -287,7 +299,8 @@ void BasicWorker<RingT, BufferRingT>::run_once() {
     begin_shutdown(Shutdown{Millis{0}});
   }
   process_inbox();
-  if (std::exchange(tick_ready_, false)) {
+  const bool tick = std::exchange(tick_ready_, false);
+  if (tick) {
     process_tick();
   }
 
@@ -332,6 +345,9 @@ void BasicWorker<RingT, BufferRingT>::run_once() {
         !listener_accepts_.empty() && !accept_progress && !batched;
   }
 
+  if (tick) {
+    publish_capacity();
+  }
   inc(init_.metrics->loop_iterations);
   set(init_.metrics->buffers_free, buffers_->free_count());
   set(init_.metrics->relay_chunks_in_use, chunks_.in_use());
@@ -606,7 +622,6 @@ const char *BasicWorker<RingT, BufferRingT>::reserve_listeners(
   if (snapshot_->generation != attempt.base_generation) {
     return "listener reservation base generation mismatch";
   }
-  reap_listeners(); // only after the current CQ batch
   for (const auto &reuse : attempt.reuse) {
     const auto *slot = listeners_->get(find_listener(reuse.old_id));
     if (!slot || slot->removing || !slot->fd ||
@@ -664,6 +679,13 @@ void BasicWorker<RingT, BufferRingT>::process_reload(bool stopping) {
       return;
     }
     lock.unlock();
+    reap_listeners();
+    const auto prepared = static_cast<uint32_t>(staged_listeners_.size());
+    const ListenerDemand demand{.active = listeners_->live() -
+                                          retiring_listeners_ - prepared,
+                                .retiring = retiring_listeners_,
+                                .prepared = prepared,
+                                .capacity = listeners_->capacity()};
     const char *failure = reserve_listeners(*attempt);
     if (!failure && attempt->tls_reservation) {
       prepare_tls(PrepareTls{attempt->tls_reservation});
@@ -671,7 +693,9 @@ void BasicWorker<RingT, BufferRingT>::process_reload(bool stopping) {
         failure = "could not prepare TLS resources on worker";
       }
     }
+    publish_capacity();
     lock.lock();
+    payload.listener_demand = demand;
     payload.failure = failure;
     if (attempt->decision == ReloadDecision::Preparing) {
       payload.state = failure ? ReloadState::Rejected : ReloadState::Ready;
@@ -701,6 +725,7 @@ void BasicWorker<RingT, BufferRingT>::process_reload(bool stopping) {
       }
     }
   }
+  publish_capacity();
   init_.mailbox->release_reload(attempt.get());
   std::lock_guard terminal_lock(attempt->mutex);
   payload.state = stopping    ? ReloadState::Stopped
@@ -931,6 +956,7 @@ void BasicWorker<RingT, BufferRingT>::remove_listener(Handle h,
     return;
   }
   slot.removing = true;
+  ++retiring_listeners_;
   slot.rearm = false;
   slot.cancel_retry.unlink();
   if (slot.accept_armed) {
@@ -973,6 +999,7 @@ template <class RingT, class BufferRingT>
 void BasicWorker<RingT, BufferRingT>::reap_listeners() {
   for (const Handle h : closed_listeners_) {
     listeners_->destroy(h);
+    --retiring_listeners_;
   }
   closed_listeners_.clear();
 }
@@ -998,6 +1025,45 @@ void BasicWorker<RingT, BufferRingT>::publish_pool_gauges() {
   }
   set(init_.metrics->relay_chunks_in_use, chunks_.in_use());
   set(init_.metrics->conns_live, connections_->live());
+}
+
+template <class RingT, class BufferRingT>
+void BasicWorker<RingT, BufferRingT>::publish_capacity() {
+  const auto &rt = init_.runtime;
+  WorkerCapacity value{
+      .observed_ns = static_cast<uint64_t>(
+          std::chrono::duration_cast<Nanos>(Clock::now().time_since_epoch())
+              .count()),
+      .generation = snapshot_->generation,
+      .accepting = phase_ == Phase::Running,
+      .sq_entries = rt.ring_sq_entries,
+      .cq_entries = rt.ring_cq_entries,
+      .buffer_bytes = buffers_->buf_size(),
+      .relay_chunk_bytes = chunks_.chunk_size(),
+      .stage_chunk_bytes = stage_.chunk_size(),
+      .route_scratch_bytes = ctx_->route_scratch.size(),
+      .tls_accepting = tls_enabled_ && phase_ == Phase::Running,
+      .tls_wire_bytes = tls_ ? tls_->wire_bytes() : 0,
+      .listeners = {listeners_->capacity(), listeners_->live()},
+      .listeners_retiring = retiring_listeners_,
+      .listeners_prepared = staged_listeners_.size(),
+      .connections = {},
+      .buffers = {rt.buffer_count, rt.buffer_count - buffers_->free_count()},
+      .exchanges = {exchanges_->capacity(), exchanges_->live()},
+      .relay = {chunks_.capacity(), chunks_.in_use()},
+      .stage = {stage_.capacity(), stage_.in_use()},
+      .idle = {ctx_->idle_upstreams ? IdleUpstreams::kCapacity : 0,
+               idle_upstreams_.live()},
+      .tls = tls_ ? CapacityUse{tls_->capacity(), tls_->live()} : CapacityUse{},
+      .buffers_unpublished = buffers_->pending_count(),
+      .relay_peak = chunks_.peak_in_use(),
+      .stage_peak = stage_.peak_in_use()};
+  for (std::size_t i = 0; i < kPoolCount; ++i) {
+    const auto pool = static_cast<PoolId>(i);
+    value.connections[i] = {connections_->capacity(pool),
+                            connections_->live(pool)};
+  }
+  init_.metrics->capacity.publish(value);
 }
 
 template <class RingT, class BufferRingT>

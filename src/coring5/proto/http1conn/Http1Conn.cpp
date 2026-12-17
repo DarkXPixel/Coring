@@ -13,8 +13,10 @@ using Http1::SessionDeadline;
 class Http1TlsPlaintext final : public TlsPlaintext {
 public:
   explicit Http1TlsPlaintext(Http1::ServerSession &session,
-                             bool drain_timeout_response) noexcept
-      : session_(session), drain_timeout_response_(drain_timeout_response) {}
+                             bool drain_timeout_response, uint32_t epoch,
+                             TimePoint deadline, const Limits &current) noexcept
+      : session_(session), drain_timeout_response_(drain_timeout_response),
+        epoch_(epoch), deadline_(deadline), current_(current) {}
 
   bool receiving() const noexcept override {
     return !drain_timeout_response_ && session_.rx() != Http1::RxState::Stopped;
@@ -28,6 +30,16 @@ public:
   }
   std::span<const std::byte> pending_send() noexcept override {
     return session_.next_send();
+  }
+  WriteBudget write_budget(TimePoint now) const noexcept override {
+    const auto &wait = session_.deadline();
+    const auto interval = session_.rx() == Http1::RxState::Idle &&
+                                  wait.kind != SessionDeadline::WriteStall
+                              ? current_.idle_timeout
+                              : session_.request_limits().idle_timeout;
+    const bool transfer =
+        wait.kind == SessionDeadline::WriteStall && wait.epoch == epoch_;
+    return {interval, transfer ? deadline_ : now + interval};
   }
   void on_staged(uint32_t bytes) noexcept override { session_.on_sent(bytes); }
   std::optional<CloseRequest> close_request() const noexcept override {
@@ -44,6 +56,9 @@ public:
 private:
   Http1::ServerSession &session_;
   bool drain_timeout_response_;
+  uint32_t epoch_;
+  TimePoint deadline_;
+  const Limits &current_;
 };
 
 DeadlineKind to_kind(SessionDeadline k) noexcept {
@@ -108,6 +123,9 @@ void Http1Conn::start(
       this, [](void *self, const Http1::RequestHead &head) noexcept {
         static_cast<Http1Conn *>(self)->select_route(head);
       }};
+  observer.current_limits = [](void *self) noexcept -> const Limits & {
+    return *static_cast<Http1Conn *>(self)->context_->limits;
+  };
   observer.on_trailers = [](void *self, uint32_t forwarded, uint32_t dropped,
                             bool rejected) noexcept {
     auto &metrics = static_cast<Http1Conn *>(self)->context_->metrics;
@@ -221,7 +239,8 @@ void Http1Conn::select_route(const Http1::RequestHead &head) noexcept {
     } else if (ctx.upstreams && ctx.chunks) {
       adapter_
           .emplace<ProxyResponder>(
-              ctx, std::get<ProxyRoute>(*match.action).upstream_id)
+              ctx, std::get<ProxyRoute>(*match.action).upstream_id,
+              s_->request_limits())
           .start(ctx, core, ex, head, tls_ != nullptr);
     } else {
       (void)ex.respond_synthetic(503);
@@ -257,19 +276,32 @@ void Http1Conn::apply_response(Exchange &ex) noexcept {
 }
 
 void Http1Conn::arm_deadline(IoContext &ctx) {
-  if (tls_ && tls_->owns_deadline()) {
-    armed_epoch_ = 0; // restore the HTTP timer when the wire is idle again
-    return;
+  if (tls_ && !tls_->serving_plaintext()) {
+    return; // handshake and shutdown have their own transport deadlines
   }
   const auto &d = s_->deadline();
-  if (d.epoch == armed_epoch_) {
+  const auto wire = tls_ ? tls_->write_deadline() : std::nullopt;
+  if (wire &&
+      (d.kind == SessionDeadline::WriteStall ||
+       (d.kind == SessionDeadline::KeepAlive && d.epoch != armed_epoch_))) {
+    // The socket, not staging, determines write progress. The next idle
+    // interval cannot start until this response has left the wire.
+    armed_epoch_ = 0;
+    core.arm_timer_at(ctx, DeadlineKind::TlsWriteStall, *wire);
     return;
   }
-  armed_epoch_ = d.epoch;
-  if (d.kind == SessionDeadline::None) {
+  if (d.epoch != armed_epoch_) {
+    armed_epoch_ = d.epoch;
+    http_deadline_ = ctx.now + d.after;
+  } else if (!tls_) {
+    return;
+  }
+  if (wire && (d.kind == SessionDeadline::None || *wire <= http_deadline_)) {
+    core.arm_timer_at(ctx, DeadlineKind::TlsWriteStall, *wire);
+  } else if (d.kind == SessionDeadline::None) {
     core.cancel_timer();
   } else {
-    core.arm_timer(ctx, to_kind(d.kind), d.after);
+    core.arm_timer_at(ctx, to_kind(d.kind), http_deadline_);
   }
 }
 
@@ -296,8 +328,6 @@ void Http1Conn::sync(IoContext &ctx) {
     }
     return;
   }
-  s_->refresh_limits(*ctx.limits);
-
   const Handle fresh = s_->take_new_exchange();
   if (!s_->exchange().valid()) {
     response_text_.reset();
@@ -334,6 +364,7 @@ void Http1Conn::sync(IoContext &ctx) {
     s_->on_exchange_events();
   }
   if (tls_) {
+    arm_deadline(ctx);
     tls_->wake();
     return;
   }
@@ -380,9 +411,6 @@ void Http1Conn::on_tls(IoContext &ctx) {
   if (stop_if_closing(ctx)) {
     return;
   }
-  if (tls_->serving_plaintext()) {
-    s_->refresh_limits(*ctx.limits);
-  }
   auto *proxy = std::get_if<ProxyResponder>(&adapter_);
   const bool timeout_response =
       proxy && proxy->dial_timed_out() && tls_->serving_plaintext();
@@ -391,7 +419,8 @@ void Http1Conn::on_tls(IoContext &ctx) {
     proxy->schedule_dial_retry(ctx, core);
     return;
   }
-  Http1TlsPlaintext application(*s_, timeout_response);
+  Http1TlsPlaintext application(*s_, timeout_response, armed_epoch_,
+                                http_deadline_, *ctx.limits);
   if (tls_->pump(ctx, core, application)) {
     sync(ctx);
   }
@@ -410,6 +439,9 @@ void Http1Conn::on_cqe(IoContext &ctx, const Cqe &cqe,
   if (tls_ && cqe.tag.aux() == kAuxConnection &&
       (kind == OpKind::Recv || kind == OpKind::Send)) {
     tls_->complete(ctx, core, cqe, lease);
+    if (!core.closing() && kind == OpKind::Send) {
+      arm_deadline(ctx);
+    }
     return;
   }
   if (kind == OpKind::Connect || kind == OpKind::LinkTimeout ||

@@ -33,17 +33,73 @@ bool ready(const ListenerReload &attempt) {
   });
 }
 
+std::string runtime_change(const RuntimeConfig &before,
+                           const RuntimeConfig &after) {
+  const auto change = [](std::string_view key, auto old, auto value) {
+    return std::format(
+        "the [runtime] section changed: {} {} -> {}: restart required", key,
+        old, value);
+  };
+  if (before == after) {
+    return {};
+  }
+  if (before.cpus != after.cpus) {
+    const auto render = [](const std::vector<int> &cpus) {
+      std::string out = "[";
+      for (const int cpu : cpus) {
+        if (out.size() > 512) {
+          out += ",...";
+          break;
+        }
+        if (out.size() > 1) {
+          out += ',';
+        }
+        out += std::to_string(cpu);
+      }
+      return out + ']';
+    };
+    return change("cpus", render(before.cpus), render(after.cpus));
+  }
+  for (std::size_t p = 0; p < kPoolCount; ++p) {
+    if (before.pools[p] != after.pools[p]) {
+      return change(std::format("pools.{}", to_string(static_cast<PoolId>(p))),
+                    before.pools[p], after.pools[p]);
+    }
+  }
+  for (const auto &[key, member] :
+       {std::pair{"workers", &RuntimeConfig::workers},
+        {"max_connections_per_worker",
+         &RuntimeConfig::max_connections_per_worker},
+        {"buffer_count", &RuntimeConfig::buffer_count},
+        {"buffer_size", &RuntimeConfig::buffer_size},
+        {"ring_sq_entries", &RuntimeConfig::ring_sq_entries},
+        {"ring_cq_entries", &RuntimeConfig::ring_cq_entries},
+        {"relay_memory_mib", &RuntimeConfig::relay_memory_mib},
+        {"http1_stage_bytes", &RuntimeConfig::http1_stage_bytes},
+        {"tls_sessions_per_worker", &RuntimeConfig::tls_sessions_per_worker}}) {
+    if (before.*member != after.*member) {
+      return change(key, before.*member, after.*member);
+    }
+  }
+  for (const auto &[key, member] :
+       {std::pair{"tick_ms", &RuntimeConfig::tick},
+        {"drain_timeout_ms", &RuntimeConfig::drain_timeout},
+        {"reload_ack_timeout_ms", &RuntimeConfig::reload_ack_timeout}}) {
+    if (before.*member != after.*member) {
+      return change(key, (before.*member).count(), (after.*member).count());
+    }
+  }
+  return "the [runtime] section changed: restart required";
+}
+
 } // namespace
 
 ConfigManager::ConfigManager(WorkerGroup &workers)
     : workers_(workers), fd_inventory_(::opendir("/proc/self/fd")) {}
 
-std::expected<void, std::string>
-ConfigManager::check_fd_budget(uint64_t candidate_fds,
-                               uint64_t candidate_listeners) {
-  if (!have_runtime_ || candidate_fds == 0) {
-    return {};
-  }
+std::expected<ConfigManager::FdBudget, std::string_view>
+ConfigManager::observe_fd_budget(uint64_t candidate_listeners,
+                                 uint64_t max_observations) {
   rlimit nofile{};
   if (!fd_inventory_ || ::getrlimit(RLIMIT_NOFILE, &nofile) != 0 ||
       nofile.rlim_cur == RLIM_INFINITY) {
@@ -66,6 +122,9 @@ ConfigManager::check_fd_budget(uint64_t candidate_fds,
     const auto [end, error] =
         std::from_chars(name.data(), name.data() + name.size(), fd);
     if (error == std::errc{} && end == name.data() + name.size()) {
+      if (observed == max_observations) {
+        return std::unexpected("FD diagnostic observation bound reached");
+      }
       ++observed;
       occupied += fd < nofile.rlim_cur;
     }
@@ -84,11 +143,30 @@ ConfigManager::check_fd_budget(uint64_t candidate_fds,
   const uint64_t accept_fds =
       std::min(observed + candidate_listeners,
                uint64_t{kMaxListenersPerWorker} * workers_.size());
-  const uint64_t reserved =
-      occupied + accept_fds + workers_.serving_fds_per_worker_ * workers_.size() +
-      control_fds;
-  if (reserved > nofile.rlim_cur || candidate_fds > nofile.rlim_cur - reserved) {
-    return std::unexpected("insufficient reload FD budget before allocation");
+  return FdBudget{
+      nofile.rlim_cur, nofile.rlim_max,
+      observed,        occupied,
+      accept_fds,      workers_.serving_fds_per_worker_ * workers_.size(),
+      control_fds};
+}
+
+std::expected<void, std::string>
+ConfigManager::check_fd_budget(uint64_t candidate_fds,
+                               uint64_t candidate_listeners) {
+  if (!have_runtime_ || candidate_fds == 0) {
+    return {};
+  }
+  auto budget = observe_fd_budget(candidate_listeners, UINT64_MAX);
+  if (!budget) {
+    return std::unexpected(std::string(budget.error()));
+  }
+  if (candidate_fds > budget->available()) {
+    return std::unexpected(std::format(
+        "insufficient reload FD budget before allocation: requested={} "
+        "available={} soft_limit={} occupied={} protected_accept={} "
+        "protected_serving={} protected_control={}",
+        candidate_fds, budget->available(), budget->soft, budget->occupied,
+        budget->accept, budget->serving, budget->control));
   }
   return {};
 }
@@ -269,23 +347,34 @@ ConfigManager::apply_locked(ParsedConfig parsed) {
   }
 
   // 1-2. Validate and check settings fixed for the process lifetime.
-  if (auto v = validate_config(parsed, have_runtime_ ? &runtime_ : nullptr);
-      !v) {
+  const auto *running =
+      have_runtime_ && parsed.runtime == runtime_ ? &runtime_ : nullptr;
+  if (auto v = validate_config(parsed, running); !v) {
     return std::unexpected(std::move(v.error()));
   }
-  if (have_runtime_ && !(parsed.runtime == runtime_)) {
-    return std::unexpected("the [runtime] section changed: restart required");
+  if (have_runtime_) {
+    if (auto reason = runtime_change(runtime_, parsed.runtime);
+        !reason.empty()) {
+      return std::unexpected(std::move(reason));
+    }
+    if (parsed.access_log != access_log_) {
+      const auto &log = parsed.access_log;
+      if (log.path != access_log_.path) {
+        return std::unexpected(
+            std::format("the [access_log] section changed: path '{}' -> '{}': "
+                        "restart required",
+                        access_log_.path, log.path));
+      }
+      return std::unexpected(std::format(
+          "the [access_log] section changed: rotate_bytes {} -> {}, "
+          "rotate_files {} -> {}: restart required",
+          access_log_.rotate_bytes, log.rotate_bytes, access_log_.rotate_files,
+          log.rotate_files));
+    }
   }
-  if (have_runtime_ && parsed.access_log != access_log_) {
-    return std::unexpected("the [access_log] section changed: restart required");
-  }
-  if (have_runtime_ &&
-      static_cast<uint64_t>(parsed.limits.max_head_bytes) +
-              parsed.runtime.buffer_size >
-          runtime_.http1_stage_effective) {
+  if (next_generation_ == 0) {
     return std::unexpected(
-        "[limits] max_head_bytes + [runtime] buffer_size exceeds the HTTP/1 "
-        "stage size workers started with (http1_stage_bytes): restart required");
+        "config generation exhausted at UINT64_MAX: restart required");
   }
   if (!workers_.running()) {
     return std::unexpected("workers are not running");
@@ -293,18 +382,6 @@ ConfigManager::apply_locked(ParsedConfig parsed) {
   if (workers_.size() != parsed.runtime.workers) {
     return std::unexpected("worker count mismatch");
   }
-  // Pools were sized from the FIRST configuration. Reject, before any worker
-  // is touched (invariant I5), a reload whose listeners do not fit them.
-  if (auto fit = check_pools_fit(have_runtime_ ? runtime_ : parsed.runtime,
-                                 parsed.listeners);
-      !fit) {
-    return std::unexpected(std::move(fit.error()));
-  }
-
-  if (parsed.listeners.size() > kMaxListenersPerWorker) {
-    return std::unexpected("listener slot capacity exhausted");
-  }
-
   // 3. stable ids: same name AND address keep their id (and their sockets).
   auto next = std::make_shared<ConfigSnapshot>();
   next->limits = parsed.limits;
@@ -319,7 +396,11 @@ ConfigManager::apply_locked(ParsedConfig parsed) {
         }
       }
     }
-    u.id = prev != nullptr ? prev->id : UpstreamId{next_upstream_id_++};
+    if (!prev && next_upstream_id_ == 0) {
+      return std::unexpected(
+          "UpstreamId exhausted at UINT32_MAX: restart required");
+    }
+    u.id = prev ? prev->id : UpstreamId{next_upstream_id_++};
     next->upstreams.push_back(std::move(u));
   }
   next->install_routes(std::move(parsed.routes));
@@ -345,7 +426,11 @@ ConfigManager::apply_locked(ParsedConfig parsed) {
       // A kept socket retains its bound endpoint, including an ephemeral port.
       spec.endpoint = prev->endpoint;
     }
-    spec.id = prev != nullptr ? prev->id : ListenerId{next_listener_id_++};
+    if (!prev && next_listener_id_ == 0) {
+      return std::unexpected(
+          "ListenerId exhausted at UINT32_MAX: restart required");
+    }
+    spec.id = prev ? prev->id : ListenerId{next_listener_id_++};
     spec.connection_id = prev ? prev->connection_id : spec.id;
     next->listeners.push_back(std::move(spec));
   }
@@ -418,9 +503,8 @@ ConfigManager::apply_locked(ParsedConfig parsed) {
   // Reserve its input FD and one entropy device fallback alongside the peak.
   const uint64_t tls_fds = have_certificates ? 2 : 0;
   const uint64_t listener_fds = n * uint64_t{attempt->add.size()};
-  if (auto funded =
-          check_fd_budget(listener_fds + root_paths.size() + tls_fds,
-                          listener_fds);
+  attempt->candidate_fds = listener_fds + root_paths.size() + tls_fds;
+  if (auto funded = check_fd_budget(attempt->candidate_fds, listener_fds);
       !funded) {
     return std::unexpected(std::move(funded.error()));
   }
@@ -587,15 +671,20 @@ ConfigManager::apply_locked(ParsedConfig parsed) {
   }
 
   const char *failure = nullptr;
+  std::optional<std::size_t> rejected_worker;
+  ListenerDemand rejected_demand;
   while (true) {
     {
       std::lock_guard decision(attempt->mutex);
       if (attempt->decision == ReloadDecision::Aborted) {
         failure = "reload preparation aborted";
       } else {
-        for (const auto &worker : attempt->workers) {
+        for (std::size_t w = 0; w < n; ++w) {
+          const auto &worker = attempt->workers[w];
           if (worker.state == ReloadState::Rejected) {
             failure = worker.failure;
+            rejected_worker = w;
+            rejected_demand = worker.listener_demand;
             break;
           }
         }
@@ -612,6 +701,17 @@ ConfigManager::apply_locked(ParsedConfig parsed) {
   }
   if (failure) {
     abort();
+    if (rejected_worker) {
+      const auto &d = rejected_demand;
+      return std::unexpected(std::format(
+          "{}: worker={} listener_requested={} listener_peak={} "
+          "listener_capacity={} listener_active={} listener_retiring={} "
+          "listener_prepared={} tls_sessions_per_worker={}",
+          failure, *rejected_worker, attempt->add.size(),
+          d.active + d.retiring + d.prepared + attempt->add.size(), d.capacity,
+          d.active, d.retiring, d.prepared,
+          parsed.runtime.tls_sessions_per_worker));
+    }
     return std::unexpected(failure);
   }
 

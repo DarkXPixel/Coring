@@ -68,10 +68,18 @@ enum class ReloadDecision { Holding, Preparing, Aborted, Committed };
 enum class ReloadState { Waiting, Ready, Rejected, Applied, Aborted, Stopped };
 enum class InstallationStatus { Applied, Pending, Incomplete };
 
+struct ListenerDemand {
+  uint32_t active{};
+  uint32_t retiring{};
+  uint32_t prepared{};
+  uint32_t capacity{};
+};
+
 struct ReloadWorker {
   ReloadState state{ReloadState::Waiting};
   bool withdrawn{false};
   const char *failure{nullptr};
+  ListenerDemand listener_demand;
   // Written on control before Commit; exclusively consumed by this worker
   // after Commit. On Abort only control touches these owners.
   std::vector<FdOwner> fds;
@@ -89,6 +97,7 @@ struct ListenerReload {
   bool admitted{false};
   std::vector<ReloadWorker> workers;
   uint64_t base_generation{0};
+  uint64_t candidate_fds{};
   std::vector<ListenerId> add;
   std::vector<ListenerId> remove;
   std::vector<ListenerReuse> reuse;

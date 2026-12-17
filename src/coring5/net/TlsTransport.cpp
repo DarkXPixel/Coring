@@ -21,7 +21,7 @@ constexpr uint64_t slot_bit(uint32_t index) noexcept {
 Result<> TlsTransportPool::init(uint32_t capacity, uint32_t max_receive,
                                 const OpenSslTicketState *tickets) {
   if (capacity == 0 || capacity > kMaxSlots || max_receive == 0 ||
-      max_receive > (1U << 20) || capacity_ != 0) {
+      max_receive > kMaxReceiveBufferBytes || capacity_ != 0) {
     return unexpected_error(Errc::InvalidArgument);
   }
   const auto ingress = std::max<std::size_t>(kCiphertextBytes, max_receive);
@@ -242,6 +242,9 @@ bool TlsTransport::drive_plaintext(IoContext &ctx, ConnCore &core,
         core.close(ctx, Errc::Internal);
         return false;
       }
+      // Staging may synchronously advance to the next pipelined request.
+      // Keep this prefix's interval through every partial wire completion.
+      write_ = application.write_budget(ctx.now);
       application.on_staged(static_cast<uint32_t>(n));
       progressed = true;
     }
@@ -317,19 +320,17 @@ void TlsTransport::send(IoContext &ctx, ConnCore &core) {
   }
 }
 
-void TlsTransport::update_write_deadline(IoContext &ctx, ConnCore &core,
-                                         bool sent) {
+void TlsTransport::update_write_deadline(TimePoint now, bool sent) {
   if (!serving_plaintext()) {
     return;
   }
   if (wire_pending() || session_.write_pending()) {
-    if (deadline_ != DeadlineKind::TlsWriteStall || sent) {
-      deadline_ = DeadlineKind::TlsWriteStall;
-      core.arm_timer(ctx, deadline_, ctx.limits->idle_timeout);
+    if (sent) {
+      write_.expires = now + write_.interval;
     }
-  } else if (deadline_ == DeadlineKind::TlsWriteStall) {
+    deadline_ = DeadlineKind::TlsWriteStall;
+  } else {
     deadline_ = DeadlineKind::Idle;
-    core.cancel_timer();
   }
 }
 
@@ -342,6 +343,11 @@ bool TlsTransport::pump(IoContext &ctx, ConnCore &core,
     }
   }
 
+  // Protocol-only output (e.g. post-handshake tickets) has no staged
+  // application prefix. Do not refresh a pending record on a pump wake.
+  if (!write_deadline()) {
+    write_ = application.write_budget(ctx.now);
+  }
   bool progressed = false;
   // Give the backend an empty BIO output queue for each turn. If a previous
   // step filled it, the pending send CQE supplies the next wake. Awaiting input
@@ -380,7 +386,7 @@ bool TlsTransport::pump(IoContext &ctx, ConnCore &core,
       receive(ctx, core);
     }
     if (!core.closing()) {
-      update_write_deadline(ctx, core, false);
+      update_write_deadline(ctx.now, false);
     }
   }
   return progressed;
@@ -395,7 +401,7 @@ void TlsTransport::complete(IoContext &ctx, ConnCore &core, const Cqe &cqe,
       return;
     }
     inc(ctx.metrics.bytes_out, static_cast<uint64_t>(cqe.res));
-    update_write_deadline(ctx, core, true);
+    update_write_deadline(ctx.now, true);
   } else {
     recv_inflight_ = false;
     if (cqe.res > 0 && lease.valid() &&

@@ -35,6 +35,9 @@ std::expected<T, std::string> field(const toml::table &t, std::string_view key,
 
 std::expected<RouteAction, std::string> parse_action(const toml::table &t) {
   const auto kind = t["action"].value<std::string_view>();
+  if (!kind) {
+    return RouteError("route action must be a string");
+  }
   const Keys common{"action", "match", "path"};
   if (kind == "respond" || kind == "redirect") {
     const bool redirect = kind == "redirect";
@@ -44,7 +47,10 @@ std::expected<RouteAction, std::string> parse_action(const toml::table &t) {
     }
     auto status = field<int64_t>(t, "status", redirect ? 302 : 200);
     if (!status || *status < 0 || *status > UINT16_MAX) {
-      return RouteError("invalid route status");
+      return RouteError(
+          status ? std::format("invalid route status = {}: expected 0..{}",
+                               *status, UINT16_MAX)
+                 : "invalid route status: " + status.error());
     }
     auto text = field<std::string>(t, payload, {});
     if (!text) {
@@ -67,7 +73,7 @@ std::expected<RouteAction, std::string> parse_action(const toml::table &t) {
     }
     auto value = t[key].value<std::string>();
     if (!value || value->empty()) {
-      return RouteError(std::format("route needs a nonempty '{}'", key));
+      return RouteError(std::format("route needs a nonempty '{}' string", key));
     }
     if (proxy) {
       return ProxyRoute{std::move(*value)};
@@ -84,9 +90,11 @@ std::expected<RouteAction, std::string> parse_action(const toml::table &t) {
         const auto *files = t["try_files"].as_array();
         if (!files || files->empty() ||
             files->size() > StaticFileOptions::max_candidates) {
-          return RouteError(std::format(
-              "static_file try_files must be an array of 1 to {} strings",
-              StaticFileOptions::max_candidates));
+          return RouteError(
+              std::format("static_file try_files must be an array of 1 to {} "
+                          "strings, got {}",
+                          StaticFileOptions::max_candidates,
+                          files ? std::to_string(files->size()) : "non-array"));
         }
         for (const auto &node : *files) {
           auto file = node.value_exact<std::string>();
@@ -141,7 +149,10 @@ std::expected<void, std::string> parse_vhost(const toml::table &t,
         dns.remove_prefix(1);
       }
       if (!valid_route_host(dns)) {
-        return RouteError(std::format("invalid host '{}'", *name));
+        return RouteError(
+            std::format("invalid host '{:.64}': expected DNS name of 1..253 "
+                        "bytes and labels of 1..63 bytes",
+                        *name));
       }
       for (auto &c : *name) {
         if (c >= 'A' && c <= 'Z') {
@@ -286,23 +297,41 @@ namespace {
 std::expected<void, std::string> validate_action(const RouteAction &action,
                                                  const ParsedConfig &cfg) {
   if (auto r = std::get_if<RespondRoute>(&action)) {
-    if (r->status < 200 || r->status > 599 || r->body().size() > (1U << 20) ||
-        (!r->body().empty() && (r->status == 204 || r->status == 304))) {
-      return RouteError("invalid respond status or body");
+    if (r->status < 200 || r->status > 599) {
+      return RouteError(
+          std::format("invalid respond status = {}: expected 200..599", r->status));
+    }
+    const auto body_max =
+        r->status == 204 || r->status == 304 ? 0 : kMaxRespondBodyBytes;
+    if (r->body().size() > body_max) {
+      return RouteError(std::format(
+          "invalid respond body size = {} bytes: expected 0..{} for status {}",
+          r->body().size(), body_max, r->status));
     }
   } else if (auto redirect = std::get_if<RedirectRoute>(&action)) {
     constexpr std::array<uint16_t, 5> codes{301, 302, 303, 307, 308};
-    if (!std::ranges::contains(codes, redirect->status) ||
-        redirect->target().empty() || redirect->target().size() > 8192 ||
+    if (!std::ranges::contains(codes, redirect->status)) {
+      return RouteError(std::format(
+          "invalid redirect status = {}: expected 301, 302, 303, 307 or 308",
+          redirect->status));
+    }
+    if (redirect->target().empty() ||
+        redirect->target().size() > kMaxLocationBytes ||
         !std::ranges::all_of(redirect->target(), [](char c) {
           return c > ' ' && static_cast<unsigned char>(c) < 127;
         })) {
-      return RouteError("invalid redirect status or target");
+      return RouteError(std::format("invalid redirect target size = {} bytes: "
+                                    "expected 1..{} visible ASCII bytes",
+                                    redirect->target().size(),
+                                    kMaxLocationBytes));
     }
   } else if (auto f = std::get_if<StaticRoute>(&action)) {
     if (f->root.size() >= PATH_MAX || !f->root.starts_with('/') ||
         f->root.find('\0') != f->root.npos) {
-      return RouteError("static_file root must be an absolute directory path");
+      return RouteError(std::format(
+          "static_file root must be an absolute directory path ({} bytes, "
+          "expected 1..{})",
+          f->root.size(), PATH_MAX - 1));
     }
     if (const auto error = f->file_options().validation_error(); !error.empty()) {
       return RouteError(std::string(error));

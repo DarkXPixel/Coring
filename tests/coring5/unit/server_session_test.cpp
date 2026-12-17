@@ -902,3 +902,35 @@ TEST(ServerSession, ConnectionToken) {
   EXPECT_EQ(connection_token(true, 1), "");
   EXPECT_EQ(connection_token(true, 0), "keep-alive");
 }
+
+TEST(ServerSession, PartialHeadAndBodyPinOnePolicyThroughExchange) {
+  Harness h;
+  h.limits_.max_request_body_bytes = 8;
+  h.limits_.queue_high_watermark = kHigh;
+  h.limits_.queue_low_watermark = kLow;
+  RequestObserver observer;
+  observer.context = &h.limits_;
+  observer.current_limits = [](void *p) noexcept -> const Limits & {
+    return *static_cast<const Limits *>(p);
+  };
+  h.session_ = std::make_unique<ServerSession>(*h.pool_, h.stage_, h.limits_,
+                                               kBuffer, h.self_, observer);
+  h.feed("POST / HTTP/1.1\r\nHost: x\r\n");
+  h.limits_.max_request_body_bytes = 4;
+  h.limits_.queue_high_watermark = 32;
+  h.limits_.max_headers = 1;
+  h.pool_->set_limits(StreamLimits::from(h.limits_));
+  h.feed("Transfer-Encoding: chunked\r\n\r\n");
+  auto *ex = h.take();
+  ASSERT_NE(ex, nullptr);
+  EXPECT_EQ(ex->stream(StreamId::Req).high(), kHigh);
+  EXPECT_EQ(ex->stream(StreamId::Res).high(), kHigh);
+  h.feed("8\r\nabcd");
+  h.feed("efgh\r\n0\r\nA: a\r\nB: b\r\n\r\n");
+  EXPECT_EQ(ex->stream(StreamId::Req).queued(), 8U);
+  EXPECT_EQ(ex->stream(StreamId::Req).state(), StreamState::Finished);
+  h.respond(*ex, 200, "");
+  EXPECT_TRUE(h.drain_out().starts_with("HTTP/1.1 200"));
+  h.feed("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 8\r\n\r\n");
+  EXPECT_TRUE(h.drain_out().starts_with("HTTP/1.1 431"));
+}

@@ -579,6 +579,12 @@ TEST(M504Reload, LateCommitCompletesThroughControlMaintenance) {
   EXPECT_EQ(result->generation, before + 1);
   EXPECT_EQ(stack.config->publication_status().second,
             InstallationStatus::Pending);
+  const auto capacity = stack.config->limits();
+  EXPECT_TRUE(capacity.contains("installation=pending")) << capacity;
+  EXPECT_TRUE(capacity.contains("candidate=committed")) << capacity;
+  EXPECT_TRUE(capacity.contains("listener_prepared=1")) << capacity;
+  EXPECT_TRUE(capacity.contains("applied_generation=" + std::to_string(before)))
+      << capacity;
   EXPECT_NE(stack.reload(configure(2)).find("busy"), std::string::npos);
 
   ReleaseGates::thaw();
@@ -641,6 +647,7 @@ TEST(M504Reload, StoppedWorkerLeavesIncompleteStatusAfterCleanup) {
   EXPECT_EQ(stack.config->publication_status(),
             (std::pair{published, InstallationStatus::Incomplete}));
   stack.workers.shutdown(0ms);
+  EXPECT_TRUE(stack.config->limits().contains("effective_cpus=unavailable"));
   EXPECT_EQ(stack.config->publication_status(),
             (std::pair{published, InstallationStatus::Incomplete}));
 }
@@ -787,6 +794,12 @@ TEST(M504Reload, FundedCandidateLeavesFreshAdmissionAvailableThroughAbort) {
       return stack.reload(candidate);
     });
     ASSERT_TRUE(wait_until(listen_entered));
+    const auto capacity = stack.config->limits();
+    EXPECT_TRUE(capacity.contains("candidate=preparing")) << capacity;
+    EXPECT_TRUE(capacity.contains("listener_prepared=2")) << capacity;
+    EXPECT_TRUE(capacity.contains("listener_candidate_peak=3")) << capacity;
+    EXPECT_TRUE(capacity.contains("fd_budget=unavailable")) << capacity;
+    EXPECT_TRUE(capacity.contains("effective_cpus=unavailable")) << capacity;
     for (unsigned n = 0; n < 4; ++n) {
       ASSERT_TRUE(echoes(port));
     }
@@ -1361,6 +1374,7 @@ name = "edge"
   attempt.reset();
   // Exercise cleanup by the real join path, independent of maintenance.
   stack.workers.shutdown(0ms);
+  EXPECT_TRUE(stack.config->limits().contains("effective_cpus=unavailable"));
   EXPECT_EQ(stack.config->publication_status(),
             (std::pair{published, InstallationStatus::Incomplete}));
 }
@@ -1485,4 +1499,120 @@ name = "edge"
   EXPECT_EQ(stack.sum(&WorkerMetrics::buffers_free), 16U);
   EXPECT_EQ(stack.sum(&WorkerMetrics::stale_events), 0U);
   EXPECT_FALSE(Client(stack.port()).connected());
+}
+
+TEST(M509Limits, TwoListenersShareOneProtocolCapacity) {
+  CORING5_REQUIRE_RING();
+  const auto config = [](uint32_t second) {
+    return std::format(R"(
+[runtime]
+max_connections_per_worker=4
+[[listener]]
+name="a"
+address="127.0.0.1:0"
+max_connections=1
+[[listener]]
+name="b"
+address="127.0.0.1:0"
+max_connections={}
+)",
+                       second);
+  };
+  Stack stack;
+  ASSERT_EQ(stack.start(config(1)), "");
+  ASSERT_NE(stack.port(0), stack.port(1));
+  auto a1 = std::make_unique<Client>(stack.port(0));
+  Client a2(stack.port(0));
+  for (Client *c : {a1.get(), &a2}) {
+    ASSERT_TRUE(c->connected());
+    ASSERT_TRUE(c->send_all("held"));
+    ASSERT_EQ(c->recv_n(4), "held");
+  }
+  Client b(stack.port(1));
+  ASSERT_TRUE(b.connected());
+  EXPECT_TRUE(b.wait_eof());
+
+  const auto active = stack.config->current();
+  const auto candidate = stack.reload(config(2));
+  EXPECT_TRUE(candidate.contains("pool capacity is 2")) << candidate;
+  EXPECT_EQ(stack.config->current(), active);
+  ASSERT_TRUE(a2.send_all("still here"));
+  ASSERT_EQ(a2.recv_n(10), "still here");
+  const auto observation = stack.config->limits();
+  EXPECT_TRUE(observation.contains("listener_sizing_contribution=2"));
+  EXPECT_TRUE(observation.contains("echo_capacity=2"));
+  a1.reset();
+  const auto deadline = Clock::now() + 1s;
+  while (stack.sum(&WorkerMetrics::conns_live) != 1 &&
+         Clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  ASSERT_EQ(stack.sum(&WorkerMetrics::conns_live), 1U);
+  EXPECT_TRUE(echoes(stack.port(1)));
+}
+
+namespace Coring5 {
+class ConfigIdentifierTest : public ::testing::Test {
+protected:
+  // Seed the last two values. Allocation, validation and publication still
+  // use the actual control path, including the reserved-zero checks.
+  static void seed(ConfigManager &manager, bool generation) {
+    if (generation) {
+      manager.next_generation_ = UINT64_MAX - 1;
+    } else {
+      manager.next_upstream_id_ = UINT32_MAX - 1;
+      manager.next_listener_id_ = UINT32_MAX - 1;
+    }
+  }
+};
+} // namespace Coring5
+
+TEST_F(ConfigIdentifierTest, LastIdsThenRejectNewNamesAndRetainService) {
+  CORING5_REQUIRE_RING();
+  Stack stack;
+  ASSERT_EQ(stack.start(echo_config(1, 1)), "");
+  Client held(stack.port());
+  ASSERT_TRUE(held.connected());
+  seed(*stack.config, false);
+  const auto groups = [](unsigned n) {
+    std::string text;
+    for (unsigned j = 0; j < n; ++j) {
+      text += std::format(
+          "\n[[upstream]]\nname='g{}'\nbackends=['127.0.0.1:1']\n", j);
+    }
+    return text;
+  };
+  ASSERT_EQ(stack.reload(echo_config(1, 3) + groups(2)), "");
+  const auto before = stack.config->current();
+  for (unsigned j = 0; j < 2; ++j) {
+    EXPECT_EQ(before->upstreams[j].id.value, UINT32_MAX - 1 + j);
+    EXPECT_EQ(before->listeners[j + 1].id.value, UINT32_MAX - 1 + j);
+  }
+  EXPECT_TRUE(stack.reload(echo_config(1, 3) + groups(3))
+                  .contains("UpstreamId exhausted"));
+  EXPECT_EQ(stack.config->current(), before);
+  EXPECT_TRUE(stack.reload(echo_config(1, 4) + groups(2))
+                  .contains("ListenerId exhausted"));
+  EXPECT_EQ(stack.config->current(), before);
+  ASSERT_TRUE(held.send_all("held"));
+  EXPECT_EQ(held.recv_n(4), "held");
+  EXPECT_TRUE(echoes(stack.port(2)));
+  EXPECT_EQ(stack.reload(echo_config(1, 3) + groups(2)), "");
+}
+
+TEST_F(ConfigIdentifierTest, GenerationCannotWrapToZero) {
+  CORING5_REQUIRE_RING();
+  Stack stack;
+  const auto cfg = echo_config(1, 1);
+  ASSERT_EQ(stack.start(cfg), "");
+  seed(*stack.config, true);
+  ASSERT_EQ(stack.reload(cfg), "");
+  EXPECT_EQ(stack.config->current()->generation, UINT64_MAX - 1);
+  ASSERT_EQ(stack.reload(cfg), "");
+  const auto before = stack.config->current();
+  ASSERT_EQ(before->generation, UINT64_MAX);
+  EXPECT_TRUE(stack.reload(cfg).contains("generation exhausted"));
+  EXPECT_EQ(stack.config->current(), before);
+  EXPECT_EQ(stack.sum(&WorkerMetrics::config_generation), UINT64_MAX);
+  EXPECT_TRUE(echoes(stack.port()));
 }

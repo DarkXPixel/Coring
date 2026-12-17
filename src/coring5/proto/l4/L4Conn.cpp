@@ -11,16 +11,6 @@ namespace {
 // Interrupted/transient results: retry the operation, do not fail the stream.
 bool is_transient(int err) noexcept { return err == EINTR || err == EAGAIN; }
 
-Millis until(const IoContext &ctx, TimePoint t) noexcept {
-  auto d = std::chrono::ceil<Millis>(t - ctx.now);
-  return d < Millis{1} ? Millis{1} : d;
-}
-
-Millis tick_ms(const IoContext &ctx) noexcept {
-  auto d = std::chrono::duration_cast<Millis>(ctx.timers.tick());
-  return d < Millis{1} ? Millis{1} : d;
-}
-
 } // namespace
 
 L4Conn::~L4Conn() {
@@ -36,7 +26,6 @@ L4Conn::~L4Conn() {
 
 void L4Conn::start(IoContext &ctx) {
   chunks_ = ctx.chunks;
-  last_activity_ = ctx.now;
 
   if (ctx.upstreams == nullptr || chunks_ == nullptr ||
       chunks_->capacity() == 0) {
@@ -68,10 +57,7 @@ void L4Conn::on_dial(IoContext &ctx, DialStatus st) {
 
 void L4Conn::start_relay(IoContext &ctx) {
   phase_ = Phase::Relaying;
-  last_activity_ = ctx.now;
-  for (unsigned d = 0; d < 2; ++d) {
-    dir_[d].progress_at = ctx.now;
-  }
+  idle_deadline_ = ctx.now + ctx.limits->idle_timeout;
   rearm_timer(ctx);
   arm_recv(ctx, 0);
   arm_recv(ctx, 1);
@@ -83,6 +69,14 @@ void L4Conn::arm_recv(IoContext &ctx, unsigned d) {
   Dir &D = dir_[d];
   if (core.closing() || core.state() == ConnCore::State::Draining ||
       D.recv_inflight || D.src_eof || D.paused || D.retry_recv) {
+    return;
+  }
+  // Every rearm, including ENOBUFS and transient errors, uses the applied
+  // watermark. A receive already queued under an older policy may finish.
+  if (D.q.bytes() >= ctx.limits->queue_high_watermark ||
+      (!D.q.empty() && chunks_->low())) {
+    D.paused = true;
+    inc(ctx.metrics.relay_pauses);
     return;
   }
   if (!core.counted(ctx.ring.recv_provided(
@@ -118,6 +112,9 @@ void L4Conn::on_recv(IoContext &ctx, const Cqe &cqe, IoBufferRing::Lease &lease,
     // The shared buffer ring is empty right now: transient. Try again on the
     // next tick instead of failing the connection.
     inc(ctx.metrics.nobufs);
+    if (!dir_[0].retry_recv && !dir_[1].retry_recv) {
+      retry_at_ = ctx.now + ctx.timers.tick();
+    }
     D.retry_recv = true;
     rearm_timer(ctx);
     return;
@@ -143,7 +140,7 @@ void L4Conn::on_recv(IoContext &ctx, const Cqe &cqe, IoBufferRing::Lease &lease,
   }
 
   inc(ctx.metrics.bytes_in, static_cast<uint64_t>(cqe.res));
-  last_activity_ = ctx.now;
+  idle_deadline_ = ctx.now + ctx.limits->idle_timeout;
   const bool was_empty = D.q.empty();
   // I10: copy out and give the buffer back immediately.
   const bool queued = D.q.push(*chunks_, lease.bytes());
@@ -154,7 +151,7 @@ void L4Conn::on_recv(IoContext &ctx, const Cqe &cqe, IoBufferRing::Lease &lease,
     return;
   }
   if (was_empty) {
-    D.progress_at = ctx.now;
+    D.stall_deadline = idle_deadline_;
   }
   kick_send(ctx, d);
   if (core.closing()) {
@@ -164,13 +161,7 @@ void L4Conn::on_recv(IoContext &ctx, const Cqe &cqe, IoBufferRing::Lease &lease,
     check_drain(ctx);
     return;
   }
-  // Backpressure (I6): stop reading this source until its queue drains.
-  if (D.q.bytes() >= ctx.limits->queue_high_watermark || chunks_->low()) {
-    D.paused = true;
-    inc(ctx.metrics.relay_pauses);
-  } else {
-    arm_recv(ctx, d);
-  }
+  arm_recv(ctx, d);
   rearm_timer(ctx);
 }
 
@@ -195,8 +186,8 @@ void L4Conn::on_send(IoContext &ctx, const Cqe &cqe, unsigned d) {
   const auto n = static_cast<uint32_t>(cqe.res);
   D.q.consume(*chunks_, std::min(n, D.q.bytes()));
   inc(ctx.metrics.bytes_out, static_cast<uint64_t>(n));
-  D.progress_at = ctx.now;
-  last_activity_ = ctx.now;
+  idle_deadline_ = ctx.now + ctx.limits->idle_timeout;
+  D.stall_deadline = idle_deadline_;
 
   kick_send(ctx, d);
   maybe_shutdown_sink(ctx, d);
@@ -263,25 +254,24 @@ void L4Conn::check_drain(IoContext &ctx) {
   core.close(ctx, Errc::Shutdown);
 }
 
-TimePoint L4Conn::deadline(const IoContext &ctx) const noexcept {
-  const Millis idle = ctx.limits->idle_timeout;
-  TimePoint dl = last_activity_ + idle;
+TimePoint L4Conn::deadline() const noexcept {
+  TimePoint dl = idle_deadline_;
   for (const Dir &D : dir_) {
     // A direction with queued bytes whose sink makes no progress is a write
     // stall even while the other direction keeps the connection "active".
     if (!D.q.empty()) {
-      dl = std::min(dl, D.progress_at + idle);
+      dl = std::min(dl, D.stall_deadline);
     }
   }
   return dl;
 }
 
 void L4Conn::rearm_timer(IoContext &ctx) {
-  TimePoint dl = deadline(ctx);
+  TimePoint dl = deadline();
   if (dir_[0].retry_recv || dir_[1].retry_recv) {
-    dl = std::min(dl, ctx.now + tick_ms(ctx));
+    dl = std::min(dl, retry_at_);
   }
-  core.arm_timer(ctx, DeadlineKind::Idle, until(ctx, dl));
+  core.arm_timer_at(ctx, DeadlineKind::Idle, dl);
 }
 
 // -------------------------------------------------------------- CQE / timer
@@ -316,21 +306,20 @@ void L4Conn::on_timer(IoContext &ctx, DeadlineKind kind) {
     }
     return;
   }
+  if (ctx.now >= deadline()) {
+    core.close(ctx, Errc::Timeout);
+    return;
+  }
   // Re-arm recvs that hit -ENOBUFS (the tick is their back-off).
   for (unsigned d = 0; d < 2; ++d) {
-    if (dir_[d].retry_recv) {
+    if (dir_[d].retry_recv && ctx.now >= retry_at_) {
       dir_[d].retry_recv = false;
       arm_recv(ctx, d);
     }
   }
-  if (core.closing()) {
-    return;
+  if (!core.closing()) {
+    rearm_timer(ctx);
   }
-  if (ctx.now >= deadline(ctx)) {
-    core.close(ctx, Errc::Timeout);
-    return;
-  }
-  rearm_timer(ctx);
 }
 
 void L4Conn::on_drain(IoContext &ctx) {

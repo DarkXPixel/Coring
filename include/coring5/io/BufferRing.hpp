@@ -104,7 +104,8 @@ public:
   [[nodiscard]] uint32_t count() const noexcept { return count_; }
   [[nodiscard]] uint32_t buf_size() const noexcept { return buf_size_; }
   [[nodiscard]] unsigned pending_count() const noexcept { return pending_; }
-  // Includes returned buffers awaiting the next publish.
+  // Worker accounting only. Includes undispatched kernel selections and
+  // returned buffers awaiting publish(). It cannot measure kernel availability.
   [[nodiscard]] uint32_t free_count() const noexcept { return available_; }
 
 private:

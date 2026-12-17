@@ -8,6 +8,10 @@
 namespace Coring5 {
 
 Result<Endpoint> Endpoint::parse(std::string_view text) {
+  // inet_pton consumes a C string. Never accept a truncated IP literal.
+  if (text.contains('\0')) {
+    return unexpected_error(Errc::InvalidArgument);
+  }
   std::string_view host;
   std::string_view port_text;
   bool bracketed = false;
@@ -97,6 +101,44 @@ std::string Endpoint::to_string() const {
     return "[" + std::string(buf) + "]:" + std::to_string(port());
   }
   return "<unspec>";
+}
+
+bool listener_overlap(const Endpoint &a, const Endpoint &b) noexcept {
+  if (a.port() != b.port() || a.port() == 0) {
+    return false;
+  }
+  struct Coverage {
+    bool v4;
+    bool v6;
+    uint32_t ipv4;
+    in6_addr ipv6;
+  };
+  const auto coverage = [](const Endpoint &ep) {
+    if (ep.family() == AF_INET) {
+      const auto &addr =
+          reinterpret_cast<const sockaddr_in *>(ep.sa())->sin_addr;
+      return Coverage{true, false, addr.s_addr, {}};
+    }
+    if (ep.family() != AF_INET6) {
+      return Coverage{true, true, 0, {}};
+    }
+    const auto &addr =
+        reinterpret_cast<const sockaddr_in6 *>(ep.sa())->sin6_addr;
+    if (IN6_IS_ADDR_V4MAPPED(&addr)) {
+      uint32_t mapped;
+      std::memcpy(&mapped, addr.s6_addr + 12, sizeof(mapped));
+      return Coverage{true, false, mapped, {}};
+    }
+    return Coverage{IN6_IS_ADDR_UNSPECIFIED(&addr) != 0, true, 0, addr};
+  };
+  const auto left = coverage(a);
+  const auto right = coverage(b);
+  return (left.v4 && right.v4 &&
+          (left.ipv4 == 0 || right.ipv4 == 0 || left.ipv4 == right.ipv4)) ||
+         (left.v6 && right.v6 &&
+          (IN6_IS_ADDR_UNSPECIFIED(&left.ipv6) ||
+           IN6_IS_ADDR_UNSPECIFIED(&right.ipv6) ||
+           IN6_ARE_ADDR_EQUAL(&left.ipv6, &right.ipv6)));
 }
 
 } // namespace Coring5

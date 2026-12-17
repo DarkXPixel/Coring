@@ -27,6 +27,8 @@ struct PreparedTls {
 
 // Install the hooks and fix the worker arena budgets before preparing TLS.
 // Worker backing storage is reserved on worker threads on first enable.
+[[nodiscard]] OpenSslLimits tls_arena_limits(std::size_t workers,
+                                             uint32_t slots) noexcept;
 [[nodiscard]] std::expected<OpenSslControlScope, std::string>
 start_tls_preparation(std::size_t workers = 0, uint32_t slots = 0);
 
@@ -40,6 +42,11 @@ prepare_certificates(std::span<const CertificateSetSpec> specs);
 // still held by a listener or a session. Final destruction stays on control.
 class TlsGenerations {
 public:
+  static constexpr std::size_t kMaxGenerations = 4;
+  [[nodiscard]] std::size_t retained() const noexcept {
+    return generations_.size();
+  }
+  [[nodiscard]] std::size_t retained_sets() const noexcept;
   [[nodiscard]] std::expected<std::shared_ptr<const PreparedTls>, std::string>
   prepare(std::span<const CertificateSetSpec> specs);
   void stage(const std::shared_ptr<const PreparedTls> &catalogue);

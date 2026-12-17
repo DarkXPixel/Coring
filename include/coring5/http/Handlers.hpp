@@ -9,6 +9,7 @@
 // (Exchange stores no head bytes yet). The serializer owns framing headers.
 // Static handlers reject hop-by-hop fields and ReverseProxy strips them.
 
+#include "coring5/base/Capacity.hpp"
 #include "coring5/base/Result.hpp"
 #include "coring5/http/Exchange.hpp"
 #include <array>
@@ -39,8 +40,7 @@ struct ApplyCursor {
 
 inline constexpr std::size_t kMaxStaticHeaders = 32;
 inline constexpr std::size_t kMaxStaticHeaderBytes = 8192;
-inline constexpr std::size_t kMaxStaticBodyBytes = 1u << 20;
-inline constexpr std::size_t kMaxLocationBytes = 8192;
+inline constexpr std::size_t kMaxStaticBodyBytes = kMaxRespondBodyBytes;
 
 [[nodiscard]] bool valid_static_header_name(std::string_view n) noexcept;
 [[nodiscard]] bool valid_static_header_value(std::string_view v) noexcept;

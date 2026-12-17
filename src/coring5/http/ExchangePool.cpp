@@ -7,7 +7,12 @@ ExchangePool::ExchangePool(uint32_t capacity, ChunkPool &chunks,
     : chunks_(&chunks), limits_(limits), pool_(capacity), ready_(capacity) {}
 
 Handle ExchangePool::open(SideRef ingress, RequestMeta meta) noexcept {
-  auto [h, ex] = pool_.create(*chunks_, limits_, ingress, meta);
+  return open(ingress, meta, limits_);
+}
+
+Handle ExchangePool::open(SideRef ingress, RequestMeta meta,
+                          StreamLimits limits) noexcept {
+  auto [h, ex] = pool_.create(*chunks_, limits, ingress, meta);
   if (ex == nullptr) {
     ++stats_.shed;
     return Handle{};

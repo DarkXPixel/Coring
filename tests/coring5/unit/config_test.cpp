@@ -1,5 +1,6 @@
 #include "coring5/config/Diff.hpp"
 #include "coring5/config/Loader.hpp"
+#include <format>
 #include <gtest/gtest.h>
 
 using namespace Coring5;
@@ -284,4 +285,221 @@ TEST(Diff, AddedRemovedKeptAndLimits) {
   EXPECT_FALSE(d.empty());
 
   EXPECT_TRUE(diff_snapshots(mk({1}, 1000), mk({1}, 1000)).empty());
+}
+
+TEST(ConfigLimits, ExactNumericTypesAndBounds) {
+  struct Case {
+    const char *table;
+    const char *key;
+    const char *value;
+    bool parses;
+    bool valid;
+  };
+  for (const Case &c :
+       {Case{"runtime", "workers", "true", false, false},
+        {"runtime", "workers", "1.0", false, false},
+        {"runtime", "workers", "-1", false, false},
+        {"runtime", "workers", "4294967296", false, false},
+        {"runtime", "workers", "0", true, false},
+        {"runtime", "workers", "1", true, true},
+        {"runtime", "workers", "1023", true, true},
+        {"runtime", "workers", "1024", true, true},
+        {"runtime", "workers", "1025", true, false},
+        {"runtime", "cpus", "42", false, false},
+        {"runtime", "cpus", "[4095]", true, true},
+        {"runtime", "cpus", "[4096]", false, false},
+        {"runtime", "cpus", "[false]", false, false},
+        {"runtime", "ring_sq_entries", "1", true, false},
+        {"runtime", "ring_sq_entries", "2", true, true},
+        {"runtime", "ring_sq_entries", "3", true, false},
+        {"runtime", "ring_cq_entries", "2047", true, false},
+        {"runtime", "ring_cq_entries", "2048", true, true},
+        {"runtime", "ring_cq_entries", "65536", true, true},
+        {"runtime", "ring_cq_entries", "65537", true, false},
+        {"runtime", "buffer_count", "1", true, false},
+        {"runtime", "buffer_count", "2", true, true},
+        {"runtime", "buffer_count", "32768", true, true},
+        {"runtime", "buffer_count", "32769", true, false},
+        {"runtime", "buffer_size", "511", true, false},
+        {"runtime", "buffer_size", "512", true, true},
+        {"runtime", "buffer_size", "513", true, true},
+        {"runtime", "tick_ms", "0", true, false},
+        {"runtime", "tick_ms", "1", true, true},
+        {"runtime", "tick_ms", "999", true, true},
+        {"runtime", "tick_ms", "1000", true, true},
+        {"runtime", "tick_ms", "1001", true, false},
+        {"runtime", "reload_ack_timeout_ms", "0", true, false},
+        {"runtime", "reload_ack_timeout_ms", "1", true, true},
+        {"runtime", "drain_timeout_ms", "0", true, true},
+        {"runtime", "drain_timeout_ms", "4294967295", true, true},
+        {"runtime", "drain_timeout_ms", "4294967296", false, false},
+        {"limits", "max_headers", "0", true, false},
+        {"limits", "max_headers", "1", true, true},
+        {"limits", "max_headers", "127", true, true},
+        {"limits", "max_headers", "128", true, true},
+        {"limits", "max_headers", "129", true, false},
+        {"limits", "max_head_bytes", "255", true, false},
+        {"limits", "max_head_bytes", "256", true, true},
+        {"limits", "max_uri_bytes", "0", true, false},
+        {"limits", "max_uri_bytes", "1", true, true},
+        {"limits", "max_request_body_bytes", "9223372036854775807", true, true},
+        {"limits", "max_request_body_bytes", "9223372036854775808", false,
+         false},
+        {"limits", "keepalive_timeout_ms", "0", true, true},
+        {"limits", "idle_timeout_ms", "49", true, false},
+        {"limits", "idle_timeout_ms", "50", true, true},
+        {"limits", "idle_timeout_ms", "51", true, true}}) {
+    SCOPED_TRACE(std::string(c.table) + "." + c.key + "=" + c.value);
+    const auto config = parse_config(std::string("[") + c.table + "]\n" +
+                                     c.key + " = " + c.value + "\n");
+    EXPECT_EQ(config.has_value(), c.parses);
+    if (!config) {
+      EXPECT_NE(config.error().find(c.key), std::string::npos)
+          << config.error();
+      continue;
+    }
+    const auto result = validate_config(*config);
+    EXPECT_EQ(result.has_value(), c.valid);
+    if (!result) {
+      EXPECT_NE(result.error().find(c.key), std::string::npos)
+          << result.error();
+    }
+  }
+}
+
+TEST(ConfigLimits, WideArithmeticAndPhysicalPoolFit) {
+  const auto excessive = parse_config("[[listener]]\nname='edge'\naddress='127."
+                                      "0.0.1:0'\nmax_connections=1048577");
+  ASSERT_FALSE(excessive);
+  EXPECT_TRUE(excessive.error().contains("max_connections = 1048577"));
+  EXPECT_TRUE(excessive.error().contains("0..1048576"));
+  auto valid = [](std::string_view input) {
+    const auto parsed = parse_config(input);
+    return parsed && validate_config(*parsed);
+  };
+  auto pools = [&](uint32_t count, std::string_view override = "") {
+    return valid(std::format(R"(
+[runtime]
+max_connections_per_worker = 1048576
+{}
+[[listener]]
+name="a"
+address="127.0.0.1:0"
+max_connections=524288
+[[listener]]
+name="b"
+address="127.0.0.1:0"
+max_connections={}
+)",
+                             override, count));
+  };
+  EXPECT_TRUE(pools(524287));
+  EXPECT_TRUE(pools(524288));
+  EXPECT_FALSE(pools(524289));
+  EXPECT_TRUE(pools(2, "[runtime.pools]\necho=524290"));
+  EXPECT_FALSE(pools(3, "[runtime.pools]\necho=524290"));
+  for (uint32_t sq : {32767U, 32768U, 32769U}) {
+    EXPECT_EQ(valid(std::format("[runtime]\nring_sq_entries={}\n"
+                                "ring_cq_entries=65536",
+                                sq)),
+              sq == 32768U);
+  }
+  EXPECT_FALSE(valid("[runtime]\nhttp1_stage_bytes=4294967295\n"
+                     "[limits]\nmax_head_bytes=4294967295"));
+  EXPECT_FALSE(valid("[runtime]\nrelay_memory_mib=1\nbuffer_size=262145\n"
+                     "[limits]\nqueue_high_watermark=262145"));
+  EXPECT_TRUE(valid("[runtime]\nrelay_memory_mib=1\nbuffer_size=262144"));
+  EXPECT_TRUE(valid("[runtime]\nrelay_memory_mib=1\nbuffer_size=262143"));
+
+  const auto l4 = R"(
+[[upstream]]
+name="origin"
+backends=["127.0.0.1:1"]
+[[listener]]
+name="relay"
+address="127.0.0.1:0"
+protocol="l4"
+upstream="origin"
+)";
+  for (uint32_t high : {UINT32_MAX - 512, UINT32_MAX - 511, UINT32_MAX - 510}) {
+    EXPECT_EQ(valid(std::format("[runtime]\nbuffer_size=512\n[limits]\n"
+                                "queue_high_watermark={}\n{}",
+                                high, l4)),
+              high <= UINT32_MAX - 511);
+  }
+}
+
+TEST(ConfigLimits, StaticEndpointCoverageAndListenerSlots) {
+  std::string text;
+  for (uint32_t i = 0; i <= 1024; ++i) {
+    text += std::format("[[listener]]\nname='l{}'\naddress='127.0.0.1:0'\n", i);
+    if (i >= 1022) {
+      const auto parsed = parse_config(text);
+      ASSERT_TRUE(parsed) << parsed.error();
+      EXPECT_EQ(validate_config(*parsed).has_value(), i < 1024);
+    }
+  }
+  const auto conflict = parse_config(R"(
+[[listener]]
+name="a"
+address="[::]:1234"
+[[listener]]
+name="b"
+address="127.0.0.1:1234"
+)");
+  ASSERT_TRUE(conflict);
+  const auto result = validate_config(*conflict);
+  ASSERT_FALSE(result);
+  EXPECT_TRUE(result.error().contains("overlaps candidate"));
+}
+
+TEST(ConfigLimits, PresentWrongTypesAndEmbeddedNulNeverSelectDefaults) {
+  const std::string listener =
+      "[[listener]]\nname='l'\naddress='127.0.0.1:0'\n";
+  const std::string upstream =
+      "[[upstream]]\nname='u'\nbackends=['127.0.0.1:1']\n";
+  const auto defaults = parse_config(listener + upstream);
+  ASSERT_TRUE(defaults);
+  EXPECT_EQ(defaults->listeners[0].protocol, ProtocolKind::Echo);
+  EXPECT_EQ(defaults->upstreams[0].policy, LbPolicy::RoundRobin);
+  for (const auto key : {"protocol", "route", "tls", "upstream", "policy"}) {
+    const auto parsed = parse_config(std::string_view(key) == "policy"
+                                         ? upstream + "policy=1.5"
+                                         : listener + key + "=true");
+    ASSERT_FALSE(parsed) << key;
+    EXPECT_TRUE(parsed.error().contains(key)) << parsed.error();
+    EXPECT_TRUE(parsed.error().contains("string")) << parsed.error();
+  }
+  for (const auto ip : {"127.0.0.1", "[::1"}) {
+    auto literal = std::string(ip) + '\0' + "ignored";
+    literal += literal.front() == '[' ? "]:42" : ":42";
+    EXPECT_FALSE(Endpoint::parse(literal));
+    literal.replace(literal.find('\0'), 1, "\\u0000");
+    const auto backend =
+        parse_config("[[upstream]]\nname='u'\nbackends=[\"" + literal + "\"]");
+    ASSERT_FALSE(backend);
+    EXPECT_TRUE(backend.error().contains("backends[0]"));
+    const auto addr =
+        parse_config("[[listener]]\nname='l'\naddress=\"" + literal + "\"");
+    ASSERT_FALSE(addr);
+    EXPECT_TRUE(addr.error().contains("address"));
+  }
+}
+
+TEST(ConfigLimits, CertificatePathsRequireStringsWithoutNul) {
+  const std::string fallback =
+      "[[certificate_set]]\nname='set'\ncert_file='cert'\n";
+  for (const auto &prefix :
+       {fallback, fallback + "key_file='key'\n"
+                             "[[certificate_set.sni]]\nname='example.org'"
+                             "\ncert_file='cert'\n"}) {
+    const auto wrong = parse_config(prefix + "key_file=false");
+    ASSERT_FALSE(wrong);
+    EXPECT_TRUE(wrong.error().contains("key_file must be a string"));
+    const auto nul = parse_config(prefix + R"(key_file="prefix\u0000suffix")");
+    ASSERT_TRUE(nul);
+    const auto valid = validate_config(*nul);
+    ASSERT_FALSE(valid);
+    EXPECT_TRUE(valid.error().contains("key_file"));
+  }
 }

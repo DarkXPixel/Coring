@@ -273,3 +273,26 @@ TEST(Routes, DiffTracksCatalogueAndKeptListenerRebindingByValue) {
   EXPECT_EQ(body(*edited, "example.com", "/api/v2"), "new");
   EXPECT_EQ(body(*old, "example.com", "/api/v2"), "exact");
 }
+
+TEST(Routes, ExactDnsHostAndLabelWidthsInConfigAndLookup) {
+  const auto check = [](const std::string &name, bool valid) {
+    const auto routes = with_listener(
+        "[[route_set]]\nname='main'\n[[route_set.vhost]]\nhosts=['" + name +
+        "']\nlocation=[{path='/',action='respond',body='match'}]");
+    const auto s = snapshot(routes);
+    ASSERT_EQ(s.has_value(), valid) << name;
+    if (valid) {
+      EXPECT_EQ(body(*s, name, "/"), "match");
+      EXPECT_TRUE(body(*s, name + "zz", "/").empty());
+    } else {
+      EXPECT_TRUE(s.error().contains("253") && s.error().contains("63"));
+    }
+  };
+  for (unsigned n : {62U, 63U, 64U}) {
+    check(std::string(n, 'a') + ".org", n <= 63);
+  }
+  const auto part = std::string(63, 'a') + ".";
+  for (unsigned n : {252U, 253U, 254U}) {
+    check(part + part + part + std::string(n - 192, 'b'), n <= 253);
+  }
+}

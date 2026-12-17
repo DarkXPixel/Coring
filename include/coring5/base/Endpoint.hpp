@@ -29,4 +29,8 @@ struct Endpoint {
   }
 };
 
+// Checks address coverage for the daemon's dual-stack listener policy.
+[[nodiscard]] bool listener_overlap(const Endpoint &a,
+                                    const Endpoint &b) noexcept;
+
 } // namespace Coring5

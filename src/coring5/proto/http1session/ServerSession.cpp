@@ -332,7 +332,7 @@ std::size_t ServerSession::run_body(std::span<const char> buf) noexcept {
 
 void ServerSession::handle_head(const RequestHead &h,
                                 std::size_t tail) noexcept {
-  ++served_;
+  served_ = count_request(served_);
   req_minor_ = h.minor_version;
   req_ka_ = h.keep_alive;
   head_only_ = h.method == "HEAD";
@@ -373,7 +373,7 @@ void ServerSession::handle_head(const RequestHead &h,
   meta.declared = plan.length;
   meta.accepts_interim = req_minor_ >= 1;
   meta.client_accepts_trailers = accepts_trailers(h);
-  const Handle ex = pool_->open(self_, meta);
+  const Handle ex = pool_->open(self_, meta, StreamLimits::from(limits_));
   if (!ex.valid()) {
     static_error(503, Errc::Overloaded);
     return;
@@ -405,6 +405,15 @@ std::size_t ServerSession::pump(std::span<const char> buf) noexcept {
   while (pos < buf.size()) {
     switch (rx_) {
     case RxState::Idle:
+      if (observer_.current_limits) {
+        limits_ = observer_.current_limits(observer_.context);
+      }
+      if (limits_.max_requests != 0 && served_ >= limits_.max_requests) {
+        want_close_ = true;
+        close_why_ = Errc::Eof;
+        stop_rx();
+        return buf.size();
+      }
       rx_ = RxState::Head;
       if (observer_.on_complete) {
         outcome_ = {};
@@ -1071,19 +1080,6 @@ void ServerSession::on_drain() noexcept {
   refresh();
 }
 
-void ServerSession::refresh_limits(const Limits &l) noexcept {
-  if (ex_.valid() || stage_len_ != 0 || rx_ != RxState::Idle || hard_ ||
-      want_close_ || l == limits_) {
-    return;
-  }
-  if (static_cast<uint64_t>(l.max_head_bytes) + buffer_size_ > cap_) {
-    return;
-  }
-  limits_ = l;
-  progress_ = true; // re-arm the idle timer with the new value
-  refresh();
-}
-
 void ServerSession::on_deadline(SessionDeadline kind) noexcept {
   progress_ = true;
   switch (kind) {
@@ -1149,14 +1145,18 @@ SessionDeadline ServerSession::compute_kind() const noexcept {
 
 void ServerSession::refresh() noexcept {
   const SessionDeadline k = compute_kind();
-  if (k != dl_.kind || progress_) {
+  if (k != dl_.kind || (progress_ && k != SessionDeadline::HeaderRead)) {
     dl_.kind = k;
     switch (k) {
     case SessionDeadline::HeaderRead:
       dl_.after = limits_.header_timeout;
       break;
     case SessionDeadline::KeepAlive:
-      dl_.after = limits_.keepalive_timeout;
+      // This timer belongs to the idle interval following the request.
+      dl_.after =
+          observer_.current_limits
+              ? observer_.current_limits(observer_.context).keepalive_timeout
+              : limits_.keepalive_timeout;
       break;
     case SessionDeadline::None:
     case SessionDeadline::MaxLifetime:

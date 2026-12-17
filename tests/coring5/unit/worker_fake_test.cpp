@@ -304,6 +304,33 @@ protected:
     return closes;
   }
 
+  void install_limits(Millis idle, uint32_t high = 262144) {
+    auto config = copy_snapshot();
+    ++config->generation;
+    config->limits.idle_timeout = idle;
+    config->limits.queue_high_watermark = high;
+    config->limits.queue_low_watermark = high / 2;
+    ApplyConfig apply{config, {}, {}, {}};
+    apply.upstreams = UpstreamPool::prepare(*config);
+    worker->apply(apply);
+  }
+  WorkerCapacity observe() {
+    worker->publish_capacity();
+    return metrics.capacity.read().value();
+  }
+  void advance_io(Millis elapsed) {
+    worker->ctx_->now += elapsed;
+    ring->flush();
+    ring->reap([this](const Cqe &cqe) { worker->dispatch(cqe); });
+    buffers().publish();
+  }
+  void fire_relay(Handle owner) {
+    ASSERT_TRUE(worker->connections_->on_timer(*worker->ctx_, PoolId::L4, owner,
+                                               DeadlineKind::Idle));
+  }
+  auto timeouts() const {
+    return get(metrics.closes[static_cast<std::size_t>(Errc::Timeout)]);
+  }
   void expire_connect_timer() {
     worker->ctx_->now += Millis{1000};
     worker->timers_->advance(worker->ctx_->now, [this](TimerNode &node) {
@@ -509,6 +536,140 @@ TEST_F(M503Dial, WheelExpiryDuringSaturationPinsDialThroughFailedCancel) {
   EXPECT_EQ(get(metrics.upstream_connect_ok), 0U);
   EXPECT_EQ(get(metrics.upstream_connect_fail), 1U);
   EXPECT_EQ(::fcntl(peer, F_GETFD), -1);
+}
+
+class M509Relay : public M503Relay {
+protected:
+  FakeSubmission operation(OpKind kind, int fd) {
+    ring->flush();
+    for (const auto &op : ring->outstanding) {
+      if (op.fd == fd && op.kind == kind) {
+        return op;
+      }
+    }
+    throw std::logic_error("missing relay operation");
+  }
+  void receive(int fd, uint32_t n, Millis elapsed = {}) {
+    const auto tag = operation(OpKind::Recv, fd).tag;
+    ASSERT_TRUE(buffers().select(2, std::vector<std::byte>(n, std::byte{42})));
+    ring->complete(tag, static_cast<int32_t>(n),
+                   IORING_CQE_F_BUFFER | (2U << IORING_CQE_BUFFER_SHIFT));
+    advance_io(elapsed);
+  }
+  void transmit(int fd, uint32_t n, Millis elapsed = {}) {
+    const auto op = operation(OpKind::Send, fd);
+    ASSERT_LE(n, op.len);
+    ring->complete(op.tag, static_cast<int32_t>(n));
+    advance_io(elapsed);
+  }
+  void check_idle(unsigned before, unsigned after) {
+    install_limits(Millis{before});
+    receive(client, 1);
+    transmit(peer, 1);
+    advance_io(Millis{before - 1});
+    install_limits(Millis{after});
+    fire_relay(connect.tag.handle());
+    EXPECT_EQ(timeouts(), 0U);
+    advance_io(Millis{1});
+    fire_relay(connect.tag.handle());
+    EXPECT_EQ(timeouts(), 1U);
+  }
+  void expect_paused() {
+    ring->flush();
+    EXPECT_TRUE(std::ranges::none_of(ring->outstanding, [&](const auto &op) {
+      return op.kind == OpKind::Recv && op.fd == client;
+    }));
+    EXPECT_EQ(get(metrics.relay_pauses), 1U);
+    EXPECT_EQ(ring->ledger_errors, 0U);
+  }
+};
+
+TEST_F(M509Relay, IncreaseNearExpiryDoesNotExtendIdle) {
+  check_idle(500, 3000);
+}
+TEST_F(M509Relay, DecreaseNearExpiryDoesNotShortenIdle) {
+  check_idle(3000, 500);
+}
+
+TEST_F(M509Relay, ProgressStartsNewIntervalButOnlyForItsOwnSink) {
+  install_limits(Millis{500});
+  receive(client, 32);
+  receive(peer, 32, Millis{100});
+  install_limits(Millis{3000});
+  transmit(peer, 1, Millis{399});
+  advance_io(Millis{100});
+  fire_relay(connect.tag.handle()); // the reverse queue expires at t=600
+  EXPECT_EQ(timeouts(), 0U);
+  advance_io(Millis{1});
+  fire_relay(connect.tag.handle());
+  EXPECT_EQ(timeouts(), 1U);
+}
+
+TEST_F(M509Relay, ShortSendUsesNewShorterInterval) {
+  install_limits(Millis{3000});
+  receive(client, 32);
+  install_limits(Millis{500});
+  transmit(peer, 1, Millis{2000});
+  advance_io(Millis{499});
+  fire_relay(connect.tag.handle());
+  EXPECT_EQ(timeouts(), 0U);
+  advance_io(Millis{1});
+  fire_relay(connect.tag.handle());
+  EXPECT_EQ(timeouts(), 1U);
+}
+
+TEST_F(M509Relay, LowerHighWithOneFullCompletionOutstanding) {
+  const auto size = buffers().buf_size();
+  install_limits(Millis{3000}, size + 1);
+  receive(client, size);
+  const auto head = operation(OpKind::Send, peer);
+  install_limits(Millis{3000}, size);
+  receive(client, size); // exactly one more full lease may arrive
+  expect_paused();
+  EXPECT_EQ(observe().relay.used, 2U);
+  EXPECT_EQ(operation(OpKind::Send, peer).buf, head.buf);
+  transmit(peer, size);
+  expect_paused();
+  transmit(peer, size / 2);
+  EXPECT_EQ(operation(OpKind::Recv, client).len, 0U);
+  transmit(peer, size / 2);
+  receive(client, 1);
+  transmit(peer, 1);
+  EXPECT_EQ(observe().relay.used, 0U);
+  EXPECT_EQ(buffers().free_count(), buffers().count());
+}
+
+TEST_F(M509Relay, EnobufsRetryRechecksNewWatermark) {
+  const auto size = buffers().buf_size();
+  install_limits(Millis{3000}, size + 1);
+  receive(client, size);
+  ring->complete(operation(OpKind::Recv, client).tag, -ENOBUFS);
+  advance_io({});
+  EXPECT_EQ(get(metrics.nobufs), 1U);
+  install_limits(Millis{3000}, size);
+  advance_io(Millis{50});
+  fire_relay(connect.tag.handle());
+  expect_paused();
+  transmit(peer, size);
+  receive(client, size);
+  transmit(peer, size);
+  EXPECT_EQ(observe().relay.used, 0U);
+  EXPECT_EQ(ring->ledger_errors, 0U);
+}
+
+TEST_F(M509Relay, SnapshotCannotInferUndispatchedBufferSelections) {
+  auto before = observe();
+  ASSERT_TRUE(buffers().select(2, {}));
+  EXPECT_EQ(observe().buffers.used, before.buffers.used);
+  auto lease = buffers().take(2, 0);
+  ASSERT_TRUE(lease.valid());
+  EXPECT_EQ(observe().buffers.used, 1U);
+  lease.release();
+  auto returned = observe();
+  EXPECT_EQ(returned.buffers.used, 0U);
+  EXPECT_EQ(returned.buffers_unpublished, 1U);
+  buffers().publish();
+  EXPECT_EQ(observe().buffers_unpublished, 0U);
 }
 
 TEST_F(M503Relay, LateReceiveAndSendPinBothFdsAndChunkAfterHardStop) {
@@ -1609,8 +1770,7 @@ private:
 
 enum class TlsTimeoutOrder { WheelFirst, CqeFirst, PendingWireSend };
 
-class TlsProxyDeadline : public WorkerTlsRingTest,
-                         public ::testing::WithParamInterface<TlsTimeoutOrder> {
+class M509TlsWrite : public WorkerTlsRingTest {
 protected:
   void SetUp() override { start_tls_worker(true); }
 
@@ -1666,6 +1826,47 @@ protected:
     FAIL() << "post-handshake output did not drain";
   }
 };
+
+class TlsProxyDeadline : public M509TlsWrite,
+                         public ::testing::WithParamInterface<TlsTimeoutOrder> {
+};
+
+// The expired dial produces a TLS 504. With no SQ credit the HTTP write
+// already has an absolute deadline before the transport can stage its bytes.
+TEST_F(M509TlsWrite, HandoffDoesNotRestartStallAfterIncrease) {
+  install_limits(Millis{1000});
+  ASSERT_NO_FATAL_FAILURE(start_request());
+  ring->sq_capacity = 0;
+  EXPECT_EQ(advance_tls(Millis{600}), 0U);
+  install_limits(Millis{3000});
+  ring->sq_capacity = 1;
+  EXPECT_EQ(advance_tls(Millis{500}), 0U);
+  ASSERT_GT(queued(OpKind::Send, client).len, 1U);
+  ring->flush();
+  EXPECT_EQ(advance_tls(Millis{400}), 0U);
+  EXPECT_EQ(advance_tls(Millis{200}), 1U);
+}
+
+TEST_F(M509TlsWrite, ShortWriteRestartsCapturedIntervalAfterDecrease) {
+  install_limits(Millis{1000});
+  ASSERT_NO_FATAL_FAILURE(start_request());
+  ring->sq_capacity = 0;
+  EXPECT_EQ(advance_tls(Millis{600}), 0U);
+  ring->sq_capacity = 1;
+  EXPECT_EQ(advance_tls(Millis{100}), 0U);
+  const auto wire = queued(OpKind::Send, client);
+  ASSERT_GT(wire.len, 1U);
+  ring->flush();
+  install_limits(Millis{200});
+  ring->complete(wire.tag, 1);
+  EXPECT_EQ(advance_tls(Millis{600}), 0U);
+  ring->sq_capacity = ~0U;
+  advance_tls(Millis{0});
+  EXPECT_EQ(queued(OpKind::Send, client).len, wire.len - 1);
+  ring->flush();
+  EXPECT_EQ(advance_tls(Millis{900}), 0U);
+  EXPECT_EQ(advance_tls(Millis{200}), 1U);
+}
 
 TEST_P(TlsProxyDeadline, ClosingAndOwnershipUnderSqPressure) {
   ASSERT_NO_FATAL_FAILURE(start_request());

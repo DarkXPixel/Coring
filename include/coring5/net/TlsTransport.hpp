@@ -1,5 +1,6 @@
 #pragma once
 
+#include "coring5/base/Capacity.hpp"
 #include "coring5/io/ConnCore.hpp"
 #include "coring5/mem/Region.hpp"
 #include "coring5/tls/OpenSsl.hpp"
@@ -26,6 +27,12 @@ public:
   [[nodiscard]] virtual uint32_t receive_credit() noexcept = 0;
   virtual void on_plaintext(std::span<const std::byte> bytes) noexcept = 0;
   [[nodiscard]] virtual std::span<const std::byte> pending_send() noexcept = 0;
+  struct WriteBudget {
+    Millis interval;
+    TimePoint expires;
+  };
+  [[nodiscard]] virtual WriteBudget
+  write_budget(TimePoint now) const noexcept = 0;
   virtual void on_staged(uint32_t bytes) noexcept = 0;
   // For graceful close, report a request once all output has been staged.
   [[nodiscard]] virtual std::optional<CloseRequest>
@@ -69,8 +76,12 @@ public:
   [[nodiscard]] bool serving_plaintext() const noexcept {
     return !close_reason_ && session_.state() == TlsState::Established;
   }
-  [[nodiscard]] bool owns_deadline() const noexcept {
-    return deadline_ != DeadlineKind::Idle;
+  // The adapter multiplexes this absolute wait with its application timer.
+  [[nodiscard]] std::optional<TimePoint> write_deadline() const noexcept {
+    if (deadline_ == DeadlineKind::TlsWriteStall) {
+      return write_.expires;
+    }
+    return std::nullopt;
   }
   static void reject(IoContext &ctx, ConnCore &core, Errc why);
 
@@ -86,7 +97,7 @@ private:
   void fail(IoContext &ctx, ConnCore &core, Errc why);
   void receive(IoContext &ctx, ConnCore &core);
   void send(IoContext &ctx, ConnCore &core);
-  void update_write_deadline(IoContext &ctx, ConnCore &core, bool sent);
+  void update_write_deadline(TimePoint now, bool sent);
 
   [[nodiscard]] bool wire_pending() const noexcept {
     return session_.pending_ciphertext() != 0 || !send_.pending().empty();
@@ -104,6 +115,7 @@ private:
   TlsSendBuffer send_;
   std::optional<Errc> close_reason_;
   std::optional<TimePoint> retire_deadline_;
+  TlsPlaintext::WriteBudget write_{};
   DeadlineKind deadline_{DeadlineKind::Idle};
   TlsProgress wait_{TlsProgress::Complete}; // handshake, staged write, shutdown
   TlsProgress read_wait_{TlsProgress::Complete};
@@ -119,7 +131,7 @@ using TlsTransportLease = std::unique_ptr<TlsTransport, TlsTransport::Reap>;
 // once per loop, including slots woken by fragmented I/O or by the engine.
 class TlsTransportPool {
 public:
-  static constexpr uint32_t kMaxSlots = 64;
+  static constexpr uint32_t kMaxSlots = kMaxTlsSlots;
 
   [[nodiscard]] Result<> init(uint32_t capacity, uint32_t max_receive,
                               const OpenSslTicketState *tickets = nullptr);
@@ -150,6 +162,10 @@ public:
   }
 
   [[nodiscard]] bool has_ready() const noexcept { return ready_ != 0; }
+  [[nodiscard]] uint32_t capacity() const noexcept { return capacity_; }
+  [[nodiscard]] std::size_t wire_bytes() const noexcept {
+    return bytes_.size();
+  }
   [[nodiscard]] uint32_t live() const noexcept {
     return capacity_ - static_cast<uint32_t>(std::popcount(free_));
   }

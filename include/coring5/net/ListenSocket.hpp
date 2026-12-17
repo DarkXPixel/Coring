@@ -21,9 +21,6 @@ struct ListenOptions {
 [[nodiscard]] Result<FdOwner> bind_tcp_listener(const Endpoint &ep,
                                                 const ListenOptions &opts);
 [[nodiscard]] Result<void> start_listening(int fd, const ListenOptions &opts);
-// Uses the current runtime's socket policy (dual-stack IPv6).
-[[nodiscard]] bool listener_overlap(const Endpoint &a,
-                                    const Endpoint &b) noexcept;
 
 // Non-blocking, close-on-exec TCP listener.
 [[nodiscard]] Result<FdOwner> create_tcp_listener(const Endpoint &ep,

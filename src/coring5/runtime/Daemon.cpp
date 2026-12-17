@@ -8,6 +8,7 @@
 #include <cstring>
 #include <format>
 #include <new>
+#include <sched.h>
 
 namespace Coring5 {
 
@@ -23,6 +24,26 @@ std::expected<void, std::string> Daemon::start() {
   }
   if (auto v = validate_config(*parsed); !v) {
     return std::unexpected(v.error());
+  }
+  if (!parsed->runtime.cpus.empty()) {
+    // Match the worker's CPU ID representation. The kernel may change the
+    // effective mask again before a worker sets its affinity.
+    const std::size_t bytes = CPU_ALLOC_SIZE(kCpuIdCount);
+    const std::unique_ptr<cpu_set_t, decltype(&free)> allowed(
+        CPU_ALLOC(kCpuIdCount), &free);
+    if (!allowed || ::sched_getaffinity(0, bytes, allowed.get()) != 0) {
+      const int error = allowed ? errno : ENOMEM;
+      return std::unexpected(std::format(
+          "[runtime] cpus: cannot read process affinity (errno {})", error));
+    }
+    for (uint32_t worker = 0; worker < parsed->runtime.workers; ++worker) {
+      const auto cpu = static_cast<std::size_t>(parsed->runtime.cpus[worker]);
+      if (!CPU_ISSET_S(cpu, bytes, allowed.get())) {
+        return std::unexpected(std::format(
+            "[runtime] cpus[{}] = {}: CPU is outside the process affinity mask",
+            worker, cpu));
+      }
+    }
   }
   if (opts_.check_only) {
     if (!parsed->certificate_sets.empty()) {
@@ -84,7 +105,8 @@ std::expected<void, std::string> Daemon::start() {
             .loop_histograms =
                 [this] { return render_loop_histograms(workers_.metrics()); },
             .status = [this] { return status(); },
-            .shutdown = [this] { request_stop(); }});
+            .shutdown = [this] { request_stop(); },
+            .limits = [this] { return config_->limits(); }});
     if (auto err = control_->start(); !err.empty()) {
       (void)stop();
       return std::unexpected(err);

@@ -99,7 +99,7 @@ coring5_module(control SOURCES control/ControlServer.cpp SYSTEM_DEPS Threads::Th
 coring5_module(runtime
   SOURCES
     runtime/Mailbox.cpp runtime/Worker.cpp runtime/WorkerGroup.cpp
-    runtime/ConfigManager.cpp runtime/Daemon.cpp runtime/TlsConfig.cpp
+    runtime/ConfigManager.cpp runtime/Daemon.cpp runtime/Limits.cpp runtime/TlsConfig.cpp
   DEPS handlers io net upstream http proto_l4 proto_http1conn proto_http2 proto_http3 control config obs tls
   SYSTEM_DEPS Threads::Threads)
 if(CORING5_M5_ARENA_AUDIT)

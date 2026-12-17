@@ -96,3 +96,30 @@ TEST(SpscRing, ProducerConsumerPreservesOrder) {
   }
   prod.join();
 }
+
+TEST(WorkerCapacity, ConcurrentReadersSeeCompleteOrUnavailableSample) {
+  WorkerCapacityShard shard;
+  EXPECT_FALSE(shard.read());
+  std::jthread writer([&] {
+    for (uint64_t gen = 1; gen <= 20000; ++gen) {
+      WorkerCapacity value;
+      value.generation = gen;
+      value.observed_ns = gen * 1000;
+      value.listeners = {gen + 1, gen};
+      value.listeners_prepared = gen / 2;
+      value.listeners_retiring = gen - value.listeners_prepared;
+      shard.publish(value);
+    }
+  });
+  for (unsigned i = 0; i < 20000; ++i) {
+    if (const auto sample = shard.read()) {
+      EXPECT_EQ(sample->observed_ns, sample->generation * 1000);
+      EXPECT_EQ(sample->listeners.capacity - sample->listeners.used, 1U);
+      EXPECT_EQ(sample->listeners_retiring + sample->listeners_prepared,
+                sample->listeners.used);
+    }
+  }
+  writer.join();
+  ASSERT_TRUE(shard.read());
+  EXPECT_EQ(shard.read()->generation, 20000U);
+}

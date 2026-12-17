@@ -10,8 +10,10 @@
 #include <atomic>
 #include <bit>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
+#include <type_traits>
 
 namespace Coring5 {
 
@@ -74,6 +76,48 @@ private:
   std::array<Counter, kBuckets> buckets_{};
 };
 
+struct CapacityUse {
+  uint64_t capacity{};
+  uint64_t used{};
+};
+
+struct WorkerCapacity {
+  uint64_t observed_ns{};
+  uint64_t generation{};
+  uint64_t accepting{};
+  uint64_t sq_entries{};
+  uint64_t cq_entries{};
+  uint64_t buffer_bytes{};
+  uint64_t relay_chunk_bytes{};
+  uint64_t stage_chunk_bytes{};
+  uint64_t route_scratch_bytes{};
+  uint64_t tls_accepting{};
+  uint64_t tls_wire_bytes{};
+  CapacityUse listeners{};
+  uint64_t listeners_retiring{};
+  uint64_t listeners_prepared{};
+  std::array<CapacityUse, kPoolCount> connections{};
+  CapacityUse buffers{}, exchanges{}, relay{}, stage{}, idle{}, tls{};
+  uint64_t buffers_unpublished{};
+  uint64_t relay_peak{}, stage_peak{};
+};
+
+// Single writer. A reader accepts only a complete observation between two
+// reads of the same even sequence. Every field is atomic, including when a
+// reader overlaps publication and must retry. No mailbox wake is needed.
+class alignas(64) WorkerCapacityShard {
+public:
+  void publish(const WorkerCapacity &value) noexcept;
+  [[nodiscard]] std::optional<WorkerCapacity> read() const noexcept;
+
+private:
+  static_assert(std::has_unique_object_representations_v<WorkerCapacity>);
+  static_assert(sizeof(WorkerCapacity) % sizeof(uint64_t) == 0);
+  using Words = std::array<uint64_t, sizeof(WorkerCapacity) / sizeof(uint64_t)>;
+  Counter sequence_{0};
+  std::array<Counter, std::tuple_size_v<Words>> words_{};
+};
+
 struct alignas(64) WorkerMetrics {
   Counter accepts{0};
   Counter accept_errors{0};
@@ -109,6 +153,9 @@ struct alignas(64) WorkerMetrics {
   Counter relay_shed{0};           // closed because the chunk pool was empty
   std::array<Counter, kErrcCount> closes{};
   Log2Histogram loop_ns;
+  // Positive only during Worker::run. Control samples affinity independently.
+  std::atomic<int> worker_tid{0};
+  WorkerCapacityShard capacity;
 };
 
 // Prometheus-style text, aggregated over all shards.

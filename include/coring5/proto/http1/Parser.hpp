@@ -15,6 +15,7 @@
 // All string_views in RequestHead point INTO the buffer passed to parse_head();
 // they are valid only while that buffer is.
 
+#include "coring5/base/Capacity.hpp"
 #include "coring5/config/Snapshot.hpp"
 #include <array>
 #include <cstddef>
@@ -53,7 +54,7 @@ struct Header {
   [[nodiscard]] bool named(std::string_view key) const noexcept;
 };
 
-inline constexpr std::size_t kMaxHeadersHard = 128;
+inline constexpr std::size_t kMaxHeadersHard = kHttp1HeaderSlots;
 // Distinct tokens remembered from all `Connection` headers (they name the
 // hop-by-hop headers a proxy must strip). More than this is rejected.
 inline constexpr std::size_t kMaxConnectionTokens = 8;

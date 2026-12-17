@@ -23,6 +23,7 @@ struct ControlHandlers {
   std::function<std::string()> loop_histograms; // raw worker counters
   std::function<std::string()> status;          // one-line status
   std::function<void()> shutdown;
+  std::function<std::string()> limits; // bounded capacity report
 };
 
 class ControlServer {
