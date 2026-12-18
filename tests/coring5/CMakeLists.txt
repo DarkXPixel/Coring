@@ -78,6 +78,7 @@ coring5_enable_warnings(coring5_unit_tls_ticket)
 coring5_add_test(coring5_unit_worker_fake
   SOURCES unit/worker_fake_test.cpp ${CORING5_FAKE_RING_IO_SOURCES}
     ${CORING5_SRC}/runtime/Worker.cpp ${CORING5_SRC}/runtime/Mailbox.cpp
+    ${CORING5_SRC}/runtime/ConfigGenerations.cpp
     ${CORING5_SRC}/net/ListenSocket.cpp
     ${CORING5_FAKE_HTTP_SOURCES}
     ${CORING5_SRC}/proto/l4/EchoConn.cpp ${CORING5_SRC}/proto/l4/L4Conn.cpp

@@ -10,7 +10,6 @@
 #include <expected>
 #include <memory>
 #include <mutex>
-#include <set>
 #include <string>
 
 namespace Coring5 {
@@ -36,6 +35,8 @@ public:
   [[nodiscard]] std::expected<bool, std::string>
   rotate_tickets(TimePoint now = Clock::now());
 
+  // Snapshot loans keep data valid across reload and worker shutdown. Until
+  // shutdown the registry retains the physical backing and its reservation.
   [[nodiscard]] std::shared_ptr<const ConfigSnapshot> current() const;
   [[nodiscard]]
   std::pair<std::shared_ptr<const ConfigSnapshot>, InstallationStatus>
@@ -65,7 +66,6 @@ private:
   check_fd_budget(uint64_t candidate_fds, uint64_t candidate_listeners = 0);
   void post_tickets(const OpenSslTicketKeys *keys);
   void reap_reload_locked();
-  void retire_route_text(const std::shared_ptr<const ConfigSnapshot> &old);
 
   WorkerGroup &workers_;
   // Open before the initial configuration starts accepting connections.
@@ -74,10 +74,6 @@ private:
   };
   std::unique_ptr<DIR, CloseDirectory> fd_inventory_;
   std::shared_ptr<const ConfigSnapshot> current_;
-  // Keep published root fds pinned here through worker acknowledgements.
-  std::shared_ptr<const StaticRoots> current_roots_;
-  // Keep the control thread responsible for freeing previous response bytes.
-  std::set<std::shared_ptr<const std::string>, std::owner_less<>> retired_text_;
   std::shared_ptr<ReloadAck> ticket_ack_;
   RuntimeConfig runtime_;
   AccessLogConfig access_log_;

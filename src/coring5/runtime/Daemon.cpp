@@ -1,5 +1,6 @@
 #include "coring5/runtime/Daemon.hpp"
 #include "coring5/io/FailStop.hpp"
+#include "coring5/runtime/TlsConfig.hpp"
 
 #ifdef CORING5_M5_ARENA_AUDIT
 #include "coring5/tls/OpenSsl.hpp"

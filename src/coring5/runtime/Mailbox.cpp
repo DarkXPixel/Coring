@@ -24,6 +24,17 @@ InstallationStatus ListenerReload::installation_status() const noexcept {
                       : InstallationStatus::Pending;
 }
 
+void ListenerReload::release_runtime() noexcept {
+  roots.reset();
+  certificates.reset();
+  tls_reservation.reset();
+  tickets = nullptr;
+  for (auto &worker : workers) {
+    worker.upstreams = {};
+    std::vector<FdOwner>().swap(worker.fds);
+  }
+}
+
 Mailbox::Mailbox() : efd_(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) {}
 Mailbox::~Mailbox() = default;
 

@@ -52,6 +52,8 @@ public:
   // Prepare allocates on the control thread. Install preserves live accounting
   // for unchanged backends and swaps preallocated entries on the worker.
   [[nodiscard]] static UpstreamPool prepare(const ConfigSnapshot &snapshot);
+  [[nodiscard]] static uint64_t
+  prepare_entry_reservation(const UpstreamSpec &spec) noexcept;
   void install(UpstreamPool &prepared) noexcept;
   // Convenience for standalone pools.
 

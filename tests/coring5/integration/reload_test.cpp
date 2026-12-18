@@ -1,5 +1,6 @@
 #include "coring5/net/ListenSocket.hpp"
 #include "coring5/runtime/Daemon.hpp"
+#include "coring5/runtime/TlsConfig.hpp"
 #include "support/TestServer.hpp"
 #include "support/TlsTestCertificate.hpp"
 #include <array>
@@ -28,6 +29,8 @@ thread_local int fail_socket_with = 0;
 thread_local unsigned socket_calls = 0;
 thread_local int last_prepared_fd = -1;
 thread_local int fail_write_after = -1;
+thread_local Coring5::WorkerGroup *capture_listen_attempt = nullptr;
+thread_local std::shared_ptr<Coring5::ListenerReload> listen_attempt;
 thread_local bool interrupt_write = false;
 } // namespace
 
@@ -103,6 +106,9 @@ extern "C" int __wrap_listen(int fd, int backlog) {
     release_listen.wait(false);
   }
   if (fail_listen_after == 0) {
+    if (capture_listen_attempt) {
+      listen_attempt = capture_listen_attempt->mailbox(0).reload();
+    }
     last_prepared_fd = fd;
     errno = EIO;
     return -1;
@@ -568,6 +574,7 @@ TEST(M504Reload, LateCommitCompletesThroughControlMaintenance) {
   Stack stack;
   ASSERT_EQ(stack.start(configure(1)), "");
   const auto before = stack.config->current()->generation;
+  const auto old = std::weak_ptr(stack.config->current());
   auto parsed = parse_config(configure(2));
   ASSERT_TRUE(parsed);
   ReleaseGates gates;
@@ -579,6 +586,7 @@ TEST(M504Reload, LateCommitCompletesThroughControlMaintenance) {
   EXPECT_EQ(result->generation, before + 1);
   EXPECT_EQ(stack.config->publication_status().second,
             InstallationStatus::Pending);
+  EXPECT_FALSE(old.expired());
   const auto capacity = stack.config->limits();
   EXPECT_TRUE(capacity.contains("installation=pending")) << capacity;
   EXPECT_TRUE(capacity.contains("candidate=committed")) << capacity;
@@ -599,10 +607,390 @@ TEST(M504Reload, LateCommitCompletesThroughControlMaintenance) {
   stack.config->reap_reload();
   EXPECT_EQ(stack.config->publication_status().second,
             InstallationStatus::Applied);
+  EXPECT_TRUE(old.expired());
   EXPECT_FALSE(stack.workers.mailbox(0).reload());
   EXPECT_FALSE(stack.workers.mailbox(1).reload());
   EXPECT_TRUE(echoes(stack.port(1)));
   EXPECT_EQ(stack.reload(configure(2)), "");
+}
+
+TEST(M514Reload, FinalOwnerReleasesRecordAndAdmissionRecoversOutOfOrder) {
+  CORING5_REQUIRE_RING();
+  const auto config = echo_config(1, 1);
+  Stack stack;
+  ASSERT_EQ(stack.start(config), "");
+  const auto port = stack.port();
+  Client established(port);
+  ASSERT_TRUE(established.connected());
+  constexpr auto capacity = ConfigGenerations::kCapacity;
+  std::array<std::shared_ptr<const ConfigSnapshot>, capacity - 1> pins;
+  std::array<std::weak_ptr<const ConfigSnapshot>, capacity - 1> observers;
+  for (std::size_t i = 0; i < pins.size(); ++i) {
+    pins[i] = stack.config->current();
+    observers[i] = pins[i];
+    ASSERT_EQ(stack.reload(config), "");
+  }
+  EXPECT_TRUE(
+      stack.config->limits().contains("active=4 occupied=4 capacity=4"));
+  for (unsigned i = 1; i <= 2; ++i) {
+    auto error = stack.reload(config);
+    EXPECT_TRUE(error.starts_with("generation retention exhausted")) << error;
+    EXPECT_EQ(stack.config->current()->generation, capacity);
+    EXPECT_TRUE(echoes(port));
+    ASSERT_TRUE(established.send_all("ping"));
+    EXPECT_EQ(established.recv_n(4), "ping");
+    EXPECT_TRUE(stack.config->limits().contains(
+        std::format("rejected_preparations={}\n", i)));
+  }
+  pins[1].reset();
+  EXPECT_TRUE(observers[1].expired()); // no new public loan can start
+  EXPECT_TRUE(stack.config->limits().contains("occupied=4 capacity=4"));
+  stack.config->reap_reload();
+  EXPECT_TRUE(observers[1].expired());
+  EXPECT_FALSE(observers.front().expired());
+  EXPECT_FALSE(observers.back().expired());
+  ASSERT_EQ(stack.reload(config), "");
+  EXPECT_EQ(stack.config->current()->generation, capacity + 1);
+
+  pins.front().reset();
+  pins.back().reset();
+  stack.config->reap_reload();
+  EXPECT_TRUE(observers.front().expired());
+  EXPECT_TRUE(observers.back().expired());
+  for (unsigned i = 0; i < 12; ++i) {
+    ASSERT_EQ(stack.reload(config), "");
+    EXPECT_TRUE(stack.config->limits().contains("occupied=1 capacity=4"));
+  }
+  EXPECT_TRUE(echoes(port));
+  stack.workers.shutdown(0ms);
+  EXPECT_TRUE(stack.config->limits().contains(
+      "generation_retention=closed administrative_generation="));
+  EXPECT_TRUE(established.wait_eof());
+}
+
+TEST(M514Reload, ByteExhaustionLeavesPublishedAndPreparedStateIntact) {
+  CORING5_REQUIRE_RING();
+  auto config = echo_config(1, 1) + R"(
+[[route_set]]
+name = "extra"
+[[route_set.vhost]]
+default = true
+location = [{path="/", action="respond", body="body"}]
+)";
+  const auto reserve_body = [&](std::size_t bytes) {
+    auto parsed = parse_config(config).value();
+    auto &action = parsed.routes.at("extra").vhosts.front().prefix.at("/");
+    auto body = std::make_shared<std::string>("body");
+    body->reserve(bytes);
+    std::get<RespondRoute>(action).text = std::move(body);
+    return parsed;
+  };
+  Stack stack;
+  ASSERT_EQ(stack.start(config), "");
+  const auto port = stack.port();
+  ASSERT_TRUE(
+      stack.config->apply(reserve_body(ConfigGenerations::kByteCapacity / 2)));
+  auto active = stack.config->current();
+  auto over =
+      stack.config->apply(reserve_body(ConfigGenerations::kByteCapacity / 2));
+  ASSERT_FALSE(over);
+  EXPECT_TRUE(over.error().starts_with("generation retention exhausted"));
+  EXPECT_EQ(stack.config->current(), active);
+  EXPECT_FALSE(stack.workers.mailbox(0).reload());
+  EXPECT_TRUE(echoes(port));
+
+  ASSERT_EQ(stack.reload(config), "");
+  auto weak = std::weak_ptr(active);
+  EXPECT_FALSE(weak.expired());
+  ASSERT_EQ(stack.reload(config), "");
+  EXPECT_TRUE(stack.config->limits().contains("occupied=2 capacity=4"));
+  active.reset();
+  stack.config->reap_reload();
+  EXPECT_TRUE(weak.expired());
+  EXPECT_TRUE(
+      stack.config->apply(reserve_body(ConfigGenerations::kByteCapacity / 2)));
+  EXPECT_TRUE(echoes(port));
+}
+
+TEST(M514Reload, FailedRoutePreparationReleasesBackingAndAllowsRetry) {
+  CORING5_REQUIRE_RING();
+  const auto original = echo_config(1, 1);
+  const auto candidate = original + R"(
+[[route_set]]
+name = "extra"
+[[route_set.vhost]]
+default = true
+location = [
+  {path="/", action="respond", body="body"},
+  {path="/static", action="static_file", root="/tmp", try_files=["$uri"]}
+]
+)";
+  Stack stack;
+  ASSERT_EQ(stack.start(original), "");
+  const auto port = stack.port();
+  auto parsed = parse_config(candidate);
+  ASSERT_TRUE(parsed) << parsed.error();
+  control_allocations = 0;
+  track_control_allocations = true;
+  auto result = stack.config->apply(std::move(*parsed));
+  track_control_allocations = false;
+  ASSERT_TRUE(result) << result.error();
+  const auto successful_allocations = control_allocations;
+  ASSERT_GT(successful_allocations, 0U);
+  ASSERT_EQ(stack.reload(original), "");
+  const auto active = stack.config->current();
+  const auto active_limits = stack.config->limits();
+  const auto first_record = active_limits.find("generation_record=");
+  ASSERT_NE(first_record, std::string::npos);
+  const auto record = active_limits.substr(
+      first_record, active_limits.find('\n', first_record) - first_record);
+
+  for (unsigned fail = 1; fail <= successful_allocations; ++fail) {
+    SCOPED_TRACE(fail);
+    auto trial = parse_config(candidate);
+    ASSERT_TRUE(trial) << trial.error();
+    const auto &routes = trial->routes.at("extra").vhosts.front().prefix;
+    auto body = std::weak_ptr(std::get<RespondRoute>(routes.at("/")).text);
+    auto options =
+        std::weak_ptr(std::get<StaticRoute>(routes.at("/static")).options);
+    ASSERT_FALSE(body.expired());
+    ASSERT_FALSE(options.expired());
+    control_allocations = 0;
+    fail_allocation = fail;
+    track_control_allocations = true;
+    auto failed = stack.config->apply(std::move(*trial));
+    track_control_allocations = false;
+    fail_allocation = 0;
+    ASSERT_FALSE(failed);
+    EXPECT_EQ(failed.error(), "out of memory");
+    EXPECT_EQ(stack.config->current(), active);
+    EXPECT_FALSE(stack.workers.mailbox(0).reload());
+    EXPECT_TRUE(body.expired());
+    EXPECT_TRUE(options.expired());
+    const auto limits = stack.config->limits();
+    EXPECT_TRUE(limits.contains("occupied=1 capacity=4"));
+    EXPECT_TRUE(limits.contains(record));
+  }
+  EXPECT_TRUE(echoes(port));
+  ASSERT_EQ(stack.reload(candidate), "");
+  EXPECT_TRUE(echoes(port));
+}
+
+TEST(M514Reload, OpaqueRouteOwnersAreReleasedAtPrepare) {
+  CORING5_REQUIRE_RING();
+  const auto config = echo_config(1, 1) + R"(
+[[route_set]]
+name = "extra"
+[[route_set.vhost]]
+default = true
+location = [
+  {path="/", action="respond", body="body"},
+  {path="/redirect", action="redirect", target="/next"},
+  {path="/static", action="static_file", root="/tmp", try_files=["$uri"]}
+]
+)";
+  Stack stack;
+  ASSERT_EQ(stack.start(config), "");
+  auto parsed = parse_config(config);
+  ASSERT_TRUE(parsed) << parsed.error();
+  struct Aggregate {
+    const std::string body = "small";
+    const std::string redirect = "/different";
+    const StaticFileOptions options{.try_files = {"$uri", "/index.html"}};
+    const std::string hidden =
+        std::string(ConfigGenerations::kByteCapacity + 1, 'x');
+  };
+  auto backing = std::make_shared<const Aggregate>();
+  auto opaque = std::weak_ptr(backing);
+  auto &routes = parsed->routes.at("extra").vhosts.front().prefix;
+  std::get<RespondRoute>(routes.at("/")).text =
+      std::shared_ptr<const std::string>(backing, &backing->body);
+  std::get<RedirectRoute>(routes.at("/redirect")).text =
+      std::shared_ptr<const std::string>(backing, &backing->redirect);
+  std::get<StaticRoute>(routes.at("/static")).options =
+      std::shared_ptr<const StaticFileOptions>(backing, &backing->options);
+  const auto expected = ConfigGenerations::reservation(*parsed);
+  backing.reset();
+  ASSERT_FALSE(opaque.expired());
+  auto applied = stack.config->apply(std::move(*parsed));
+  ASSERT_TRUE(applied) << applied.error();
+  EXPECT_TRUE(opaque.expired());
+  const auto snapshot = stack.config->current();
+  const auto &published = snapshot->routes.at("extra").vhosts.front().prefix;
+  EXPECT_EQ(std::get<RespondRoute>(published.at("/")).body(), "small");
+  EXPECT_EQ(std::get<RedirectRoute>(published.at("/redirect")).target(),
+            "/different");
+  EXPECT_EQ(std::get<StaticRoute>(published.at("/static")).options->try_files,
+            (std::vector<std::string>{"$uri", "/index.html"}));
+  EXPECT_TRUE(stack.config->limits().contains(
+      std::format("occupied=1 capacity=4 reserved_bytes={}", expected)));
+  EXPECT_TRUE(echoes(stack.port()));
+}
+
+TEST(M514Reload, NormalizedBytesAdmitExactlyAndRejectOneOver) {
+  CORING5_REQUIRE_RING();
+  const auto config = echo_config(1, 1) + R"(
+[[route_set]]
+name = "extra"
+[[route_set.vhost]]
+default = true
+location = [{path="/", action="respond", body="body"}]
+)";
+  Stack stack;
+  ASSERT_EQ(stack.start(config), "");
+  auto make_candidate = [&](std::size_t capacity) {
+    auto parsed = parse_config(config).value();
+    auto text = std::make_shared<std::string>("body");
+    text->reserve(capacity);
+    auto &action = parsed.routes.at("extra").vhosts.front().prefix.at("/");
+    std::get<RespondRoute>(action).text = std::move(text);
+    return parsed;
+  };
+  const auto active_bytes = ConfigGenerations::reservation(make_candidate(15));
+  const auto fixed_bytes =
+      ConfigGenerations::reservation(make_candidate(4096)) - 4096;
+  const auto exact =
+      ConfigGenerations::kByteCapacity - fixed_bytes - active_bytes;
+  auto over = stack.config->apply(make_candidate(exact + 1));
+  ASSERT_FALSE(over);
+  EXPECT_TRUE(over.error().starts_with("generation retention exhausted"));
+  EXPECT_EQ(stack.config->current()->generation, 1U);
+  EXPECT_TRUE(echoes(stack.port()));
+  auto admitted = stack.config->apply(make_candidate(exact));
+  ASSERT_TRUE(admitted) << admitted.error();
+  EXPECT_EQ(admitted->generation, 2U);
+  EXPECT_TRUE(stack.config->limits().contains(
+      std::format("occupied=1 capacity=4 reserved_bytes={}",
+                  ConfigGenerations::kByteCapacity - active_bytes)));
+  EXPECT_TRUE(echoes(stack.port()));
+}
+
+TEST(M514Reload, AbortRetryKeepsAttemptIdentityWithReusedGeneration) {
+  CORING5_REQUIRE_RING();
+  const auto parse = [](unsigned listeners, bool large) {
+    auto parsed = parse_config(echo_config(1, listeners) + R"(
+[[route_set]]
+name = "extra"
+[[route_set.vhost]]
+default = true
+location = [{path="/", action="respond", body="body"}]
+)")
+                      .value();
+    if (large) {
+      auto text = std::make_shared<std::string>("body");
+      text->reserve(ConfigGenerations::kByteCapacity / 2);
+      std::get<RespondRoute>(
+          parsed.routes.at("extra").vhosts.front().prefix.at("/"))
+          .text = std::move(text);
+    }
+    return parsed;
+  };
+  Stack stack;
+  auto initial = parse(2, false);
+  ASSERT_TRUE(stack.workers.start(initial.runtime));
+  stack.config = std::make_unique<ConfigManager>(stack.workers);
+  ASSERT_TRUE(stack.config->apply(std::move(initial)));
+  const auto stable_bytes = ConfigGenerations::reservation(parse(1, false));
+  const auto large_bytes = ConfigGenerations::reservation(parse(2, true));
+  const auto small_abort_bytes =
+      ConfigGenerations::reservation(parse(2, false));
+
+  for (const bool release_large_first : {false, true}) {
+    ASSERT_TRUE(stack.config->apply(parse(1, false)));
+    const auto current = stack.config->current()->generation;
+    std::array<std::shared_ptr<ListenerReload>, 2> attempts;
+    std::array<std::shared_ptr<const ConfigSnapshot>, 2> pins;
+    for (std::size_t i = 0; i < pins.size(); ++i) {
+      capture_listen_attempt = &stack.workers;
+      fail_listen_after = 0;
+      auto rejected = stack.config->apply(parse(2, i == 0));
+      fail_listen_after = -1;
+      capture_listen_attempt = nullptr;
+      ASSERT_FALSE(rejected);
+      EXPECT_TRUE(rejected.error().contains("listen failed"));
+      attempts[i] = std::move(listen_attempt);
+      ASSERT_TRUE(attempts[i]);
+      pins[i] = attempts[i]->snapshot;
+      EXPECT_EQ(pins[i]->generation, current + 1);
+      const auto deadline = Clock::now() + 2s;
+      while (stack.workers.mailbox(0).reload()) {
+        ASSERT_LT(Clock::now(), deadline);
+        std::this_thread::yield();
+      }
+      stack.config->reap_reload();
+      EXPECT_EQ(stack.config->current()->generation, current);
+    }
+    auto committed = stack.config->apply(parse(1, false));
+    ASSERT_TRUE(committed) << committed.error();
+    ASSERT_EQ(committed->generation, current + 1);
+    const auto limits = stack.config->limits();
+    EXPECT_TRUE(limits.contains(
+        std::format("occupied=3 capacity=4 reserved_bytes={}",
+                    stable_bytes + large_bytes + small_abort_bytes)));
+    EXPECT_TRUE(limits.contains(
+        std::format("generation_record={} state=retiring", current + 1)));
+    EXPECT_TRUE(limits.contains(
+        std::format("generation_record={} state=active", current + 1)));
+    auto over = stack.config->apply(parse(1, true));
+    ASSERT_FALSE(over);
+    EXPECT_EQ(stack.config->current()->generation, current + 1);
+    EXPECT_TRUE(echoes(stack.port()));
+
+    const std::size_t first = release_large_first ? 0 : 1;
+    auto weak_first = std::weak_ptr(pins[first]);
+    pins[first].reset();
+    attempts[first].reset();
+    stack.config->reap_reload();
+    EXPECT_TRUE(weak_first.expired());
+    EXPECT_TRUE(stack.config->limits().contains(
+        std::format("occupied=2 capacity=4 reserved_bytes={}",
+                    stable_bytes + (release_large_first ? small_abort_bytes
+                                                        : large_bytes))));
+    auto weak_last = std::weak_ptr(pins[1 - first]);
+    pins[1 - first].reset();
+    attempts[1 - first].reset();
+    stack.config->reap_reload();
+    EXPECT_TRUE(weak_last.expired());
+    EXPECT_TRUE(stack.config->limits().contains(
+        std::format("occupied=1 capacity=4 reserved_bytes={}", stable_bytes)));
+    auto accepted = stack.config->apply(parse(1, true));
+    ASSERT_TRUE(accepted) << accepted.error();
+    EXPECT_EQ(accepted->generation, current + 2);
+    EXPECT_TRUE(echoes(stack.port()));
+  }
+}
+
+TEST(M514Reload, ShutdownEndsRuntimeAccountingAndPreservesAdministrativeLoan) {
+  CORING5_REQUIRE_RING();
+  Stack stack;
+  const auto config = echo_config(1, 1) + R"(
+[[route_set]]
+name = "extra"
+[[route_set.vhost]]
+default = true
+location = [{path="/", action="respond", body="administrative"}]
+)";
+  ASSERT_EQ(stack.start(config), "");
+  auto external = stack.config->current();
+  const auto weak = std::weak_ptr(external);
+  auto bytes = std::weak_ptr(
+      std::get<RespondRoute>(
+          external->routes.at("extra").vhosts.front().prefix.at("/"))
+          .text);
+  stack.workers.shutdown(0ms);
+  EXPECT_EQ(stack.config->publication_status(),
+            (std::pair{external, InstallationStatus::Applied}));
+  const auto limits = stack.config->limits();
+  EXPECT_TRUE(
+      limits.contains("generation_retention=closed administrative_generation=1 "
+                      "administrative_snapshot=true released_records=0"));
+  EXPECT_FALSE(limits.contains("generation_record="));
+  stack.config.reset();
+  EXPECT_EQ(weak.lock(), external);
+  EXPECT_EQ(*bytes.lock(), "administrative");
+  external.reset();
+  EXPECT_TRUE(weak.expired());
+  EXPECT_TRUE(bytes.expired());
 }
 
 TEST(M504Reload, StoppedWorkerLeavesIncompleteStatusAfterCleanup) {
@@ -669,6 +1057,15 @@ TEST(M504Reload, LatePrepareAfterDeadlineMustReleaseBeforeAdmission) {
   EXPECT_NE(stack.reload(configure(2)).find("preparation timed out"),
             std::string::npos);
   EXPECT_EQ(stack.config->current(), active);
+  auto queued_candidate = [&] {
+    for (std::size_t i = 0; i < stack.workers.size(); ++i) {
+      if (auto attempt = stack.workers.mailbox(i).reload()) {
+        return std::weak_ptr(attempt->snapshot);
+      }
+    }
+    return std::weak_ptr<const ConfigSnapshot>{};
+  }();
+  ASSERT_FALSE(queued_candidate.expired());
   EXPECT_NE(stack.reload(configure(2)).find("busy"), std::string::npos);
 
   ReleaseGates::thaw();
@@ -682,6 +1079,7 @@ TEST(M504Reload, LatePrepareAfterDeadlineMustReleaseBeforeAdmission) {
   stack.config->reap_reload();
   ASSERT_FALSE(stack.workers.mailbox(0).reload());
   ASSERT_FALSE(stack.workers.mailbox(1).reload());
+  EXPECT_TRUE(queued_candidate.expired());
   EXPECT_EQ(stack.reload(configure(2)), "");
   EXPECT_TRUE(echoes(stack.port(1)));
 }
@@ -1432,6 +1830,154 @@ bool read_tls_prefix_before(SSL *ssl, int fd, std::span<char> prefix,
 }
 
 } // namespace
+
+TEST(M514Reload, CertificateRotationRetainsFourSessionGenerations) {
+  CORING5_REQUIRE_RING();
+  auto pems = [] {
+    auto preparation = start_tls_preparation(1, 8);
+    EXPECT_TRUE(preparation);
+    return preparation ? std::array{make_test_pem(1), make_test_pem(2)}
+                       : std::array<TestPem, 2>{};
+  }();
+  ASSERT_TRUE(pems[0] && pems[1]);
+  const auto config = [&](std::size_t pem, unsigned body) {
+    const auto path =
+        "/proc/self/fd/" + std::to_string(fileno(pems[pem].get()));
+    return std::string{R"(
+[runtime]
+buffer_count = 16
+tls_sessions_per_worker = 8
+drain_timeout_ms = 100
+[[listener]]
+name = "web"
+address = "127.0.0.1:0"
+protocol = "http1"
+max_connections = 8
+route = "site"
+tls = "edge"
+[[route_set]]
+name = "site"
+[[route_set.vhost]]
+default = true
+)"} + std::format(R"(location = [{{path="/", action="respond", body="{}"}}]
+[[certificate_set]]
+name = "edge"
+cert_file = "{}"
+key_file = "{}"
+)",
+                  body, path, path);
+  };
+  Stack stack;
+  ASSERT_EQ(stack.start(config(0, 1)), "");
+  auto control = OpenSslControlScope::acquire();
+  ASSERT_TRUE(control);
+  using Context = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
+  const std::array contexts{
+      Context{SSL_CTX_new(TLS_client_method()), SSL_CTX_free},
+      Context{SSL_CTX_new(TLS_client_method()), SSL_CTX_free}};
+  for (std::size_t i = 0; i < contexts.size(); ++i) {
+    ASSERT_TRUE(contexts[i]);
+    std::rewind(pems[i].get());
+    const std::unique_ptr<X509, decltype(&X509_free)> trusted{
+        PEM_read_X509(pems[i].get(), nullptr, nullptr, nullptr), X509_free};
+    ASSERT_TRUE(trusted);
+    ASSERT_EQ(X509_STORE_add_cert(SSL_CTX_get_cert_store(contexts[i].get()),
+                                  trusted.get()),
+              1);
+    SSL_CTX_set_verify(contexts[i].get(), SSL_VERIFY_PEER, nullptr);
+  }
+  struct Peer {
+    FdOwner socket;
+    std::unique_ptr<SSL, decltype(&SSL_free)> ssl{nullptr, SSL_free};
+  };
+  const auto endpoint = stack.config->current()->listeners.front().endpoint;
+  const auto connect = [&](Peer &peer, long serial, bool trusted = true) {
+    peer.socket.reset(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    ASSERT_TRUE(peer.socket);
+    const timeval timeout{.tv_sec = 2, .tv_usec = 0};
+    ASSERT_EQ(::setsockopt(peer.socket.get(), SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                           sizeof(timeout)),
+              0);
+    ASSERT_EQ(::setsockopt(peer.socket.get(), SOL_SOCKET, SO_SNDTIMEO, &timeout,
+                           sizeof(timeout)),
+              0);
+    ASSERT_EQ(::connect(peer.socket.get(), endpoint.sa(), endpoint.len), 0);
+    peer.ssl.reset(
+        SSL_new(contexts[static_cast<std::size_t>(serial - 1)].get()));
+    ASSERT_TRUE(peer.ssl);
+    ASSERT_EQ(SSL_set_fd(peer.ssl.get(), peer.socket.get()), 1);
+    if (!trusted) {
+      EXPECT_NE(connect_tls(peer.ssl.get()), 1);
+      EXPECT_NE(SSL_get_verify_result(peer.ssl.get()), X509_V_OK);
+      ERR_clear_error();
+      return;
+    }
+    ASSERT_EQ(connect_tls(peer.ssl.get()), 1);
+    EXPECT_EQ(SSL_get_verify_result(peer.ssl.get()), X509_V_OK);
+    const auto *cert = SSL_get0_peer_certificate(peer.ssl.get());
+    ASSERT_NE(cert, nullptr);
+    EXPECT_EQ(ASN1_INTEGER_get(X509_get0_serialNumber(cert)), serial);
+  };
+  const auto request = [](Peer &peer, unsigned body) {
+    constexpr std::string_view get = "GET / HTTP/1.1\r\nHost: site\r\n\r\n";
+    ASSERT_EQ(SSL_write(peer.ssl.get(), get.data(), get.size()), get.size());
+    const auto reply =
+        std::format("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{}", body);
+    const int flags = ::fcntl(peer.socket.get(), F_GETFL);
+    ASSERT_GE(flags, 0);
+    ASSERT_EQ(::fcntl(peer.socket.get(), F_SETFL, flags | O_NONBLOCK), 0);
+    std::array<char, 128> buffer{};
+    ASSERT_TRUE(read_tls_prefix_before(peer.ssl.get(), peer.socket.get(),
+                                       std::span(buffer).first(reply.size()),
+                                       Clock::now() + 2s));
+    ASSERT_EQ(::fcntl(peer.socket.get(), F_SETFL, flags), 0);
+    EXPECT_EQ(std::string_view(buffer.data(), reply.size()), reply);
+  };
+  std::array<Peer, ConfigGenerations::kCapacity> peers;
+  for (std::size_t i = 0; i < peers.size(); ++i) {
+    if (i != 0) {
+      ASSERT_EQ(stack.reload(config(i % 2, static_cast<unsigned>(i + 1))), "");
+    }
+    ASSERT_NO_FATAL_FAILURE(connect(peers[i], static_cast<long>(i % 2 + 1)));
+    ASSERT_NO_FATAL_FAILURE(request(peers[i], static_cast<unsigned>(i + 1)));
+  }
+  auto rejected = stack.reload(config(0, 5));
+  EXPECT_TRUE(rejected.starts_with("generation retention exhausted"))
+      << rejected;
+  EXPECT_EQ(stack.config->current()->generation, 4U);
+  EXPECT_TRUE(
+      stack.config->limits().contains("active=4 occupied=4 capacity=4"));
+  EXPECT_TRUE(
+      stack.config->limits().contains("tls_catalogues=sampled retained=4"));
+  ASSERT_NO_FATAL_FAILURE(request(peers[0], 4));
+
+  // Close the second oldest session while leaving the oldest one established.
+  peers[1] = Peer{};
+  const auto deadline = Clock::now() + 2s;
+  for (;;) {
+    stack.config->reap_reload();
+    if (stack.config->limits().contains("active=4 occupied=3 capacity=4")) {
+      break;
+    }
+    ASSERT_LT(Clock::now(), deadline);
+    std::this_thread::yield();
+  }
+  ASSERT_EQ(stack.reload(config(0, 5)), "");
+  ASSERT_NO_FATAL_FAILURE(request(peers[0], 5));
+  {
+    Peer revoked;
+    ASSERT_NO_FATAL_FAILURE(connect(revoked, 2, false));
+  }
+  Peer fresh;
+  ASSERT_NO_FATAL_FAILURE(connect(fresh, 1));
+  ASSERT_NO_FATAL_FAILURE(request(fresh, 5));
+  stack.workers.shutdown(0ms);
+  const auto limits = stack.config->limits();
+  EXPECT_TRUE(limits.contains(
+      "generation_retention=closed administrative_generation="));
+  EXPECT_TRUE(limits.contains("tls_catalogues=sampled retained=0"));
+  EXPECT_EQ(stack.sum(&WorkerMetrics::stale_events), 0U);
+}
 
 TEST(M503TlsReal, ForcedShutdownWithEstablishedHttp1Tls) {
   CORING5_REQUIRE_RING();

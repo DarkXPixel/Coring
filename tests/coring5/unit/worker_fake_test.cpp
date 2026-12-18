@@ -1,3 +1,4 @@
+#include "coring5/runtime/ConfigGenerations.hpp"
 #include "coring5/runtime/TlsConfig.hpp"
 #include "coring5/runtime/Worker.hpp"
 
@@ -377,6 +378,8 @@ protected:
     EXPECT_TRUE(mailbox.reserve_reload(attempt));
     return attempt;
   }
+  auto &idle_upstreams() { return worker->idle_upstreams_; }
+  auto &upstreams() { return *worker->upstreams_; }
   const auto &staged() const { return worker->staged_listeners_; }
   auto *get_listener(Handle handle) { return worker->listeners_->get(handle); }
   bool destroy_unarmed_listener(Handle handle) {
@@ -950,6 +953,373 @@ class M503Listener : public WorkerRingTest {
 protected:
   void SetUp() override { ASSERT_NO_FATAL_FAILURE(start_worker()); }
 };
+
+TEST(M514Generations, ExactByteReservationAndAbortRelease) {
+  ConfigGenerations generations;
+  const auto capacity = ConfigGenerations::kByteCapacity;
+  EXPECT_FALSE(generations.admit(capacity + 1));
+  EXPECT_TRUE(generations.admit(capacity - 1));
+  ConfigGenerations::Record first;
+  first.generation = 1;
+  first.reserved_bytes = capacity - 1;
+  const auto active = first.lend_snapshot(std::make_shared<ConfigSnapshot>());
+  generations.stage(std::move(first));
+  generations.publish(*active);
+  EXPECT_FALSE(generations.admit(2));
+  ASSERT_TRUE(generations.admit(1));
+  ConfigGenerations::Record second;
+  second.generation = 2;
+  second.reserved_bytes = 1;
+  auto snapshot = second.lend_snapshot(std::make_shared<ConfigSnapshot>());
+  generations.stage(std::move(second));
+  EXPECT_EQ(generations.reserved_bytes(), capacity);
+  EXPECT_FALSE(generations.admit(1));
+  generations.collect(); // aborted delivery still owns the snapshot
+  EXPECT_EQ(generations.retained(), 2U);
+  snapshot.reset();
+  generations.collect();
+  EXPECT_EQ(generations.released(), 1U);
+  EXPECT_EQ(generations.reserved_bytes(), capacity - 1);
+  EXPECT_EQ(generations.rejected(), 3U);
+  EXPECT_TRUE(generations.admit(1));
+}
+
+TEST(M514Generations, WeakAcquisitionDuringCollectionPreservesLastOwner) {
+  ConfigGenerations generations;
+  std::atomic<int> gate{0};
+  std::thread::id empty_destroyer;
+  std::thread::id live_destroyer;
+  std::weak_ptr<const std::string> weak_route;
+  const auto stage = [&](uint64_t id, auto deleter) {
+    ConfigGenerations::Record record;
+    record.generation = id;
+    record.reserved_bytes = id;
+    auto snapshot =
+        std::shared_ptr<ConfigSnapshot>(new ConfigSnapshot, deleter);
+    if (id == 2) {
+      auto &action = snapshot->routes["site"].vhosts.emplace_back().exact["/"];
+      action = RespondRoute{200, "narrow"};
+      record.pin_routes(snapshot->routes);
+      weak_route = std::get<RespondRoute>(action).text;
+    }
+    auto loan = record.lend_snapshot(std::move(snapshot));
+    generations.stage(std::move(record));
+    return loan;
+  };
+  auto barrier = stage(1, [&](const ConfigSnapshot *value) {
+    delete value;
+    gate.store(1);
+    gate.notify_one();
+    gate.wait(1);
+  });
+  auto empty = stage(2, [&](const ConfigSnapshot *value) {
+    empty_destroyer = std::this_thread::get_id();
+    delete value;
+  });
+  auto live = stage(3, [&](const ConfigSnapshot *value) {
+    live_destroyer = std::this_thread::get_id();
+    delete value;
+  });
+  auto weak_empty = std::weak_ptr(empty);
+  auto weak_live = std::weak_ptr(live);
+  barrier.reset();
+  empty.reset();
+  auto borrower = std::thread([&, existing = std::move(live)]() mutable {
+    gate.wait(0);
+    EXPECT_FALSE(weak_empty.lock());
+    auto narrow = weak_route.lock();
+    EXPECT_NE(narrow, nullptr);
+    if (narrow) {
+      EXPECT_EQ(*narrow, "narrow");
+    }
+    auto late = weak_live.lock();
+    EXPECT_EQ(late, existing);
+    existing.reset();
+    gate.store(2);
+    gate.notify_one();
+    gate.wait(2);
+    late.reset();
+  });
+  generations.collect();
+  EXPECT_EQ(generations.retained(), 2U);
+  EXPECT_EQ(generations.reserved_bytes(), 5U);
+  EXPECT_EQ(empty_destroyer, std::this_thread::get_id());
+  gate.store(3);
+  gate.notify_one();
+  borrower.join();
+  EXPECT_EQ(live_destroyer, std::thread::id{});
+  EXPECT_FALSE(weak_live.lock());
+  EXPECT_FALSE(weak_route.lock());
+  EXPECT_EQ(generations.reserved_bytes(), 5U);
+  generations.collect();
+  EXPECT_EQ(live_destroyer, std::this_thread::get_id());
+  EXPECT_EQ(generations.released(), 3U);
+  EXPECT_EQ(generations.reserved_bytes(), 0U);
+}
+
+TEST(M514Generations, ReusesKnownRouteBackingAcrossIndependentLoans) {
+  for (const bool release_first : {true, false}) {
+    ConfigGenerations generations;
+    auto opaque = std::make_shared<const std::string>("shared");
+    auto opaque_observer = std::weak_ptr(opaque);
+    std::weak_ptr<const std::string> backing;
+    std::array<std::shared_ptr<const std::string>, 2> pins;
+    for (std::size_t i = 0; i < pins.size(); ++i) {
+      RouteSets routes;
+      auto &action = routes["site"].vhosts.emplace_back().exact["/"];
+      std::get<RespondRoute>(action).text = i == 0 ? opaque : pins[0];
+      ConfigGenerations::Record record;
+      record.generation = i + 1;
+      record.reserved_bytes = 1;
+      record.pin_routes(routes);
+      pins[i] = std::get<RespondRoute>(action).text;
+      if (i == 0) {
+        EXPECT_NE(pins[0].get(), opaque.get());
+        // Inspect the physical backing through the unit's control record.
+        backing =
+            *std::static_pointer_cast<const std::shared_ptr<const std::string>>(
+                record.routes.front());
+      }
+      generations.stage(std::move(record));
+    }
+    opaque.reset();
+    EXPECT_TRUE(opaque_observer.expired());
+    ASSERT_EQ(pins[0].get(), pins[1].get());
+    EXPECT_TRUE(pins[0].owner_before(pins[1]) || pins[1].owner_before(pins[0]));
+    pins[release_first ? 0 : 1].reset();
+    generations.collect();
+    EXPECT_FALSE(backing.expired());
+    EXPECT_EQ(generations.released(), 1U);
+    EXPECT_EQ(generations.reserved_bytes(), 1U);
+    pins[release_first ? 1 : 0].reset();
+    EXPECT_FALSE(backing.expired());
+    generations.collect();
+    EXPECT_TRUE(backing.expired());
+    EXPECT_EQ(generations.released(), 2U);
+    EXPECT_EQ(generations.reserved_bytes(), 0U);
+  }
+}
+
+class M514Http : public M503Listener {};
+
+TEST_F(M514Http, PendingSendKeepsRouteAcrossCommitUntilTerminalCompletion) {
+  ConfigGenerations generations;
+  auto original = copy_snapshot();
+  original->generation = 1;
+  auto &spec = original->listeners.emplace_back();
+  spec.id = ListenerId{1};
+  spec.protocol = ProtocolKind::Http1;
+  spec.route = "site";
+  auto &routes = original->routes[spec.route];
+  routes.hosts.emplace("", 0);
+  auto &action = routes.vhosts.emplace_back().exact["/"];
+  action = RespondRoute{200, std::string(1024 * 1024, 'x')};
+  ConfigGenerations::Record record;
+  record.generation = 1;
+  record.reserved_bytes = 1;
+  record.pin_routes(original->routes);
+  auto loan = record.lend_snapshot(original);
+  const auto bytes = std::weak_ptr(std::get<RespondRoute>(action).text);
+  const auto snapshot = std::weak_ptr(loan);
+  generations.stage(std::move(record));
+  generations.publish(*loan);
+  const auto listener_id = spec.id;
+  original.reset();
+  listener = ::dup(mailbox.event_fd());
+  ASSERT_GE(listener, 0);
+  ApplyConfig apply{std::move(loan), {}, {}, {}};
+  apply.add.push_back({listener_id, FdOwner(listener)});
+  mailbox.post(std::move(apply));
+  notify_mailbox();
+  step();
+  accept_tag = queued(OpKind::Accept, listener).tag;
+  client = ::dup(mailbox.event_fd());
+  ASSERT_GE(client, 0);
+  ring->complete(accept_tag, client);
+  step();
+  constexpr std::string_view request = "GET / HTTP/1.1\r\nHost: site\r\n\r\n";
+  feed(queued(OpKind::Recv, client).tag, std::as_bytes(std::span(request)));
+  const auto output = queued(OpKind::Send, client);
+  const auto data =
+      std::string(static_cast<const char *>(output.buf), output.len);
+  ASSERT_TRUE(data.starts_with("HTTP/1.1 200"));
+
+  auto next = copy_snapshot();
+  next->generation = 2;
+  next->routes.at("site").vhosts.front().exact.at("/") =
+      RespondRoute{200, "new"};
+  ConfigGenerations::Record replacement;
+  replacement.generation = next->generation;
+  auto next_loan = replacement.lend_snapshot(next);
+  generations.stage(std::move(replacement));
+  auto attempt = prepare_reload(std::move(next));
+  attempt->snapshot = next_loan;
+  notify_mailbox();
+  step();
+  ASSERT_EQ(attempt->workers.front().state, ReloadState::Ready);
+  attempt->decision = ReloadDecision::Committed;
+  generations.publish(*next_loan);
+  notify_mailbox();
+  step();
+  ASSERT_EQ(attempt->workers.front().state, ReloadState::Applied);
+  generations.collect();
+  EXPECT_TRUE(snapshot.expired());
+  EXPECT_FALSE(bytes.expired());
+  EXPECT_EQ(generations.retained(), 2U);
+  EXPECT_EQ(std::string_view(static_cast<const char *>(output.buf), output.len),
+            data);
+
+  shutdown(Millis{0});
+  ring->complete(queued(OpKind::Cancel, client).tag, -ENOENT);
+  ring->complete(listener_cancel, 0);
+  ring->complete(accept_tag, -ECANCELED);
+  step();
+  generations.collect();
+  EXPECT_FALSE(bytes.expired());
+  ring->complete(output.tag, -ECANCELED);
+  complete_remaining();
+  expect_clean();
+  EXPECT_TRUE(bytes.expired()); // public loans ended with the CQE
+  EXPECT_EQ(generations.reserved_bytes(), 1U); // private backing remains
+  generations.collect();
+  EXPECT_TRUE(bytes.expired());
+  EXPECT_EQ(generations.released(), 1U);
+}
+
+TEST_F(M514Http, FileLookupKeepsOptionsAndDuplicateDirectoryAcrossCommit) {
+  ConfigGenerations generations;
+  auto original = copy_snapshot();
+  original->generation = 1;
+  auto &spec = original->listeners.emplace_back();
+  spec.id = ListenerId{1};
+  spec.protocol = ProtocolKind::Http1;
+  spec.route = "files";
+  auto &routes = original->routes[spec.route];
+  routes.hosts.emplace("", 0);
+  auto &action = routes.vhosts.emplace_back().prefix["/"];
+  action = StaticRoute{
+      "/tmp", std::make_shared<const StaticFileOptions>(
+                  StaticFileOptions{.try_files = {"$uri", "/original.html"}})};
+  auto roots = std::make_shared<StaticRoots>();
+  auto root = StaticFileRoot::open("/tmp");
+  ASSERT_TRUE(root);
+  const int prepared_fd = root->fd();
+  roots->directories.emplace("/tmp", std::move(*root));
+  ConfigGenerations::Record record;
+  record.generation = 1;
+  record.reserved_bytes = 1;
+  record.roots = roots;
+  record.pin_routes(original->routes);
+  auto loan = record.lend_snapshot(original);
+  const auto options = std::weak_ptr(std::get<StaticRoute>(action).options);
+  generations.stage(std::move(record));
+  generations.publish(*loan);
+  const auto listener_id = spec.id;
+  original.reset();
+
+  listener = ::dup(mailbox.event_fd());
+  ASSERT_GE(listener, 0);
+  ApplyConfig apply{std::move(loan), {}, {}, {}};
+  apply.roots = std::move(roots);
+  apply.add.push_back({listener_id, FdOwner(listener)});
+  mailbox.post(std::move(apply));
+  notify_mailbox();
+  step();
+  accept_tag = queued(OpKind::Accept, listener).tag;
+  client = ::dup(mailbox.event_fd());
+  ASSERT_GE(client, 0);
+  ring->complete(accept_tag, client);
+  step();
+  constexpr std::string_view request =
+      "GET /file HTTP/1.1\r\nHost: site\r\n\r\n";
+  feed(queued(OpKind::Recv, client).tag, std::as_bytes(std::span(request)));
+  auto open =
+      std::ranges::find(ring->pending, OpKind::FileOpen, &FakeSubmission::kind);
+  ASSERT_NE(open, ring->pending.end());
+  const auto first = *open;
+  EXPECT_STREQ(static_cast<const char *>(first.buf), "file");
+  ASSERT_NE(first.fd, prepared_fd);
+
+  auto next = copy_snapshot();
+  next->generation = 2;
+  next->routes.at("files").vhosts.front().prefix.at("/") =
+      RespondRoute{200, "new"};
+  ConfigGenerations::Record replacement;
+  replacement.generation = next->generation;
+  auto next_loan = replacement.lend_snapshot(next);
+  generations.stage(std::move(replacement));
+  auto attempt = prepare_reload(std::move(next));
+  attempt->snapshot = next_loan;
+  notify_mailbox();
+  step();
+  ASSERT_EQ(attempt->workers.front().state, ReloadState::Ready);
+  attempt->decision = ReloadDecision::Committed;
+  notify_mailbox();
+  step();
+  ASSERT_EQ(attempt->workers.front().state, ReloadState::Applied);
+
+  generations.publish(*next_loan);
+  generations.collect();
+  EXPECT_FALSE(options.expired());
+  EXPECT_EQ(::fcntl(prepared_fd, F_GETFD), -1);
+  EXPECT_GE(::fcntl(first.fd, F_GETFD), 0);
+  ring->complete(first.tag, -ENOENT);
+  step();
+  const auto fallback = queued(OpKind::FileOpen, first.fd);
+  EXPECT_STREQ(static_cast<const char *>(fallback.buf), "original.html");
+  shutdown(Millis{0});
+  ring->complete(queued(OpKind::Cancel, client).tag, -ENOENT);
+  ring->complete(listener_cancel, 0);
+  ring->complete(accept_tag, -ECANCELED);
+  step();
+  generations.collect();
+  EXPECT_GE(::fcntl(fallback.fd, F_GETFD), 0);
+  EXPECT_FALSE(options.expired());
+  ring->complete(fallback.tag, -ECANCELED);
+  complete_remaining();
+  expect_clean();
+  EXPECT_EQ(::fcntl(fallback.fd, F_GETFD), -1);
+  EXPECT_TRUE(options.expired());
+  EXPECT_EQ(generations.reserved_bytes(), 1U);
+  generations.collect();
+  EXPECT_EQ(generations.reserved_bytes(), 0U);
+}
+
+TEST_F(M514Http, CommitFencesChangedIdleUpstreamAndKeepsCompatibleSocket) {
+  const auto install = [&](uint64_t generation, const char *address) {
+    auto snapshot = copy_snapshot();
+    snapshot->generation = generation;
+    snapshot->upstreams = {
+        {UpstreamId{1}, "origin", {*Endpoint::parse(address)}}};
+    auto attempt = prepare_reload(snapshot);
+    attempt->workers[0].upstreams = UpstreamPool::prepare(*snapshot);
+    notify_mailbox();
+    step();
+    ASSERT_EQ(attempt->workers[0].state, ReloadState::Ready);
+    attempt->decision = ReloadDecision::Committed;
+    notify_mailbox();
+    step();
+    EXPECT_EQ(attempt->workers[0].state, ReloadState::Applied);
+  };
+  ASSERT_NO_FATAL_FAILURE(install(1, "127.0.0.1:8080"));
+  auto before = upstreams().pick(UpstreamId{1}, Clock::now());
+  ASSERT_TRUE(before);
+  int pair[2];
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair), 0);
+  FdOwner peer(pair[1]);
+  idle_upstreams().park(*before, Clock::now() + Millis{5000}, FdOwner(pair[0]));
+  ASSERT_EQ(idle_upstreams().live(), 1U);
+
+  ASSERT_NO_FATAL_FAILURE(install(2, "127.0.0.1:8080"));
+  EXPECT_EQ(idle_upstreams().live(), 1U);
+  EXPECT_GE(::fcntl(pair[0], F_GETFD), 0);
+  ASSERT_NO_FATAL_FAILURE(install(3, "127.0.0.1:8081"));
+  EXPECT_EQ(idle_upstreams().live(), 0U);
+  EXPECT_EQ(::fcntl(pair[0], F_GETFD), -1);
+  EXPECT_EQ(upstreams().endpoint(*before), nullptr);
+  char byte;
+  EXPECT_EQ(::recv(peer.get(), &byte, 1, MSG_DONTWAIT), 0);
+}
 
 class M504Listener : public M503Listener {};
 
@@ -2030,6 +2400,64 @@ TEST_F(WorkerTlsRetireTest, DisableRetainsPoolAndCertificateThroughFinalCqe) {
   mailbox.post(Shutdown{Millis{1000}});
   notify_mailbox();
   ring->complete(accept_tag, -ECANCELED);
+  expect_clean();
+}
+
+using M514Tls = WorkerTlsRetireTest;
+
+TEST_F(M514Tls, RetiringSetKeepsHandshakeThroughTargetAfterCancel) {
+  // The fake worker is on this test thread. Collect the last TLS reference
+  // after disabling the pool has detached the worker arena.
+  ConfigGenerations generations;
+  ConfigGenerations::Record record;
+  record.generation = 1;
+  record.reserved_bytes = 1;
+  record.certificates = std::move(certificates_);
+  auto set = std::weak_ptr(record.certificates->sets.at("edge"));
+  auto catalogue = std::weak_ptr(record.certificates);
+  record.pin_certificates();
+  generations.stage(std::move(record));
+  const auto recv = queued(OpKind::Recv, client);
+  auto attempt = prepare_reload(copy_snapshot());
+  auto next = std::make_shared<ConfigSnapshot>(*attempt->snapshot);
+  next->generation = 2;
+  next->listeners.clear();
+  attempt->snapshot = std::move(next);
+  attempt->remove.push_back(ListenerId{1});
+  notify_mailbox();
+  step();
+  ASSERT_EQ(attempt->workers.front().state, ReloadState::Ready);
+  attempt->decision = ReloadDecision::Committed;
+  notify_mailbox();
+  step();
+  ASSERT_EQ(attempt->workers.front().state, ReloadState::Applied);
+  generations.collect(); // catalogue can die, but the TLS set is still pinned
+  EXPECT_TRUE(catalogue.expired());
+  ASSERT_FALSE(set.expired());
+  EXPECT_EQ(generations.retained(), 1U);
+  const auto cancel = queued(OpKind::Cancel, client);
+  ring->complete(cancel.tag, 0);
+  ring->complete(queued(OpKind::Cancel, listener).tag, 0);
+  ring->complete(accept_tag, -ECANCELED);
+  step();
+  generations.collect();
+  EXPECT_FALSE(set.expired());
+  EXPECT_EQ(tls_live(), 1U);
+  EXPECT_GE(::fcntl(client, F_GETFD), 0);
+  ring->complete(recv.tag, -ECANCELED);
+  step();
+  EXPECT_EQ(tls_pool(), nullptr);
+  EXPECT_EQ(::fcntl(client, F_GETFD), -1);
+  EXPECT_FALSE(set.expired());
+  auto control = OpenSslControlScope::acquire();
+  ASSERT_TRUE(control);
+  generations.collect();
+  EXPECT_TRUE(set.expired());
+  EXPECT_EQ(generations.released(), 1U);
+
+  mailbox.post(Shutdown{Millis{0}});
+  notify_mailbox();
+  complete_remaining();
   expect_clean();
 }
 

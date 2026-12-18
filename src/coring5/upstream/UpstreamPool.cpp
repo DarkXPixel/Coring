@@ -51,6 +51,12 @@ UpstreamPool UpstreamPool::prepare(const ConfigSnapshot &snapshot) {
   return next;
 }
 
+uint64_t
+UpstreamPool::prepare_entry_reservation(const UpstreamSpec &spec) noexcept {
+  return sizeof(Entry) + spec.name.capacity() +
+         spec.backends.size() * (sizeof(Endpoint) + sizeof(BackendState));
+}
+
 void UpstreamPool::install(UpstreamPool &prepared) noexcept {
   for (auto &entry : prepared.entries_) {
     if (auto *old = find(entry.spec.id); old && old->spec == entry.spec) {

@@ -96,12 +96,14 @@ Keep the implemented TLS 1.3 ingress and inline transport. **M5.03 is the first 
 
 | Phase | Dependencies and intermediate exit |
 | --- | --- |
-| M5-A — Runtime safety and correctness | M5.03 quiescence, M5.04 listener reservation and [M5.09 limits](../TODO.md#m5-09) are complete. [M5.14](../TODO.md#m5-14) is next in M5-A. Its M5.03 and M5.04 dependencies are complete. M5.14 bounds transitively retained generations, policy changes and delayed ACK. |
-| M5-B — Memory architecture and resource scaling | M5.01 absorbs M5.14 reservations into one process ledger. M5.02 requires the I/O proof, ledger, limit contract and baseline disposition. M5.05 measures responder storage removed from idle HTTP/1 slots. |
+| M5-A — Runtime safety and correctness | Complete. M5.03 quiescence, M5.04 listener reservation, [M5.09 limits](../TODO.md#m5-09) and [M5.14 generation retirement](../TODO.md#m5-14) are independently accepted. |
+| M5-B — Memory architecture and resource scaling | [M5.01](../TODO.md#m5-01) is next in the implementation order. M5.03 and M5.14 satisfy its dependencies. M5.01 absorbs the local generation reservations into one process ledger. M5.02 requires the I/O proof, ledger, limit contract and baseline disposition. M5.05 moves responder storage out of idle HTTP/1 slots. |
 | M5-C — Cryptographic backend research | Start M5.10 on the existing runtime alongside A and B. Attribute shared synchronization, actual waits, allocator ownership and retained mappings. Establish feasibility before backend-specific scaling work. |
 | M5-D — Scalable and bounded TLS runtime | M5.06 proves application-data exchange at 63, 64, 65 and 1,024 simultaneously established sessions on one worker, including admission, idle progress, reuse and bounded work. M5.07 budgets all worker classes and measures indivisible calls. M5.08 protects admitted work. Repeat M5.10 on the integrated runtime. |
 | M5-E — Complete upstream TLS | M5.11 verifies trust and peer identity. M5.12 pools complete sessions, fences incompatible idle sessions on worker apply and preserves active operations. M5.14 supplies retirement within M5. |
 | M5-F — Production qualification | M5.13 exercises both TLS hops on the sole [approved physical CachyOS host](OPERATIONS.md#approved-deployment-profile). Require policy, interoperability, shutdown, overload, rotation, resource and latency gates. |
+
+[M5.15](../TODO.md#m5-15) has no prerequisite and can proceed with M5.01. The [M5.10 early research checkpoint](../TODO.md#tls-research-checkpoint) can also proceed independently. The final M5.10 qualification still follows M5.06–M5.08.
 
 A kept-listener rotation must sustain valid handshakes. Include forced allocation failure, secure verification failure, full/resumed throughput, record throughput and worker tails. Deployment backend and numerical thresholds remain open. Keep kTLS optional and measure inline handshake cost before considering offload. [M5 tasks](../TODO.md#m5-03) · [Backend gates](ARCHITECTURE.md#tls-backend-qualification)
 

@@ -3,14 +3,16 @@
 #include "coring5/control/ControlServer.hpp"
 #include "coring5/handlers/StaticFileRoot.hpp"
 #include "coring5/net/ListenSocket.hpp"
+#include "coring5/runtime/TlsConfig.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
 #include <format>
 #include <new>
 #include <optional>
-#include <thread>
+#include <set>
 #include <sys/resource.h>
+#include <thread>
 
 namespace Coring5 {
 
@@ -199,57 +201,33 @@ void ConfigManager::reap_reload_locked() {
   {
     std::lock_guard state(workers_.state_);
     auto &attempt = workers_.pending_;
-    if (!attempt) {
-      return;
+    if (attempt) {
+      std::lock_guard decision(attempt->mutex);
+      if (!terminal(*attempt)) {
+        return;
+      }
+      if (attempt->decision == ReloadDecision::Committed) {
+        workers_.installation_ = attempt->installation_status();
+      }
+      finished = std::move(attempt);
     }
-    std::lock_guard decision(attempt->mutex);
-    if (!terminal(*attempt)) {
-      return;
-    }
-    if (attempt->decision == ReloadDecision::Committed) {
-      workers_.installation_ = attempt->installation_status();
-    }
-    finished = std::move(attempt);
   }
-  const bool committed = finished->decision == ReloadDecision::Committed;
+  if (!finished && workers_.generations_.retained() ==
+                       (workers_.generations_.published() != 0 ? 1U : 0U)) {
+    return;
+  }
+  const bool committed =
+      finished && finished->decision == ReloadDecision::Committed;
   auto tls_control = OpenSslControlScope::acquire();
-  finished.reset();
+  if (finished) {
+    finished->release_runtime();
+    finished.reset();
+  }
   if (committed) {
     workers_.retired_tickets_.reset();
   }
-  if (tls_control) {
-    workers_.tls_generations_.collect();
-  }
-  std::erase_if(retired_text_,
-                [](const auto &text) { return text.use_count() == 1; });
-}
-
-void ConfigManager::retire_route_text(
-    const std::shared_ptr<const ConfigSnapshot> &old) {
-  std::erase_if(retired_text_,
-                [](const auto &text) { return text.use_count() == 1; });
-  if (!old) {
-    return;
-  }
-  // On an ack timeout a worker may still start a response from this snapshot.
-  const bool snapshot_in_use = old.use_count() > 1;
-  const auto retain = [this, snapshot_in_use](const auto &text) {
-    if (text && (snapshot_in_use || text.use_count() > 1)) {
-      retired_text_.insert(text);
-    }
-  };
-  for (const auto &[name, set] : old->routes) {
-    for (const auto &host : set.vhosts) {
-      for (const auto *paths : {&host.exact, &host.prefix}) {
-        for (const auto &[path, action] : *paths) {
-          if (const auto *respond = std::get_if<RespondRoute>(&action)) {
-            retain(respond->text);
-          } else if (const auto *redirect = std::get_if<RedirectRoute>(&action)) {
-            retain(redirect->text);
-          }
-        }
-      }
-    }
+  if (!workers_.tls_initialized_ || tls_control) {
+    workers_.generations_.collect();
   }
 }
 
@@ -382,9 +360,36 @@ ConfigManager::apply_locked(ParsedConfig parsed) {
   if (workers_.size() != parsed.runtime.workers) {
     return std::unexpected("worker count mismatch");
   }
+  auto &generations = workers_.generations_;
+  const auto exhausted = [&generations](uint64_t bytes) {
+    return std::unexpected(std::format(
+        "generation retention exhausted: retained={} capacity={} "
+        "reserved_bytes={} available_bytes={} requested_bytes{}{}",
+        generations.retained(), ConfigGenerations::kCapacity,
+        generations.reserved_bytes(),
+        ConfigGenerations::kByteCapacity - generations.reserved_bytes(),
+        bytes > ConfigGenerations::kByteCapacity ? ">" : "=",
+        std::min(bytes, ConfigGenerations::kByteCapacity)));
+  };
+  const auto estimate = ConfigGenerations::reservation(parsed);
+  if (!generations.admit(estimate)) {
+    return exhausted(estimate);
+  }
+  std::optional<OpenSslControlScope> tls_control;
+  ConfigGenerations::Record record;
+  record.pin_routes(parsed.routes);
+  // Untrusted owners are gone. Charge the actual independent capacities,
+  // since copying into supported storage can change allocator rounding.
+  const auto bytes = ConfigGenerations::reservation(parsed);
+  if (!generations.admit(bytes)) {
+    return exhausted(bytes);
+  }
+  record.reserved_bytes = bytes;
   // 3. stable ids: same name AND address keep their id (and their sockets).
   auto next = std::make_shared<ConfigSnapshot>();
   next->limits = parsed.limits;
+  next->upstreams.reserve(parsed.upstreams.size());
+  next->listeners.reserve(parsed.listeners.size());
   // Upstreams: the name is the identity, so an unchanged name keeps its id.
   for (auto &u : parsed.upstreams) {
     const UpstreamSpec *prev = nullptr;
@@ -450,11 +455,12 @@ ConfigManager::apply_locked(ParsedConfig parsed) {
   ConfigDiff diff = diff_snapshots(current_ ? *current_ : empty, *next);
 
   const std::size_t n = workers_.size();
-  std::optional<OpenSslControlScope> tls_control;
+  record.generation = next->generation;
+  const auto snapshot = record.lend_snapshot(next);
   auto attempt = std::make_shared<ListenerReload>(n);
   attempt->base_generation = current_ ? current_->generation : 0;
   attempt->remove = diff.removed;
-  attempt->snapshot = next;
+  attempt->snapshot = snapshot;
   if (enabling_tls) {
     attempt->tls_reservation =
         std::make_shared<ReloadAck>(static_cast<uint32_t>(n));
@@ -518,13 +524,15 @@ ConfigManager::apply_locked(ParsedConfig parsed) {
     }
     tls_control.emplace(std::move(*control));
     workers_.tls_initialized_ = true;
-    auto prepared = workers_.tls_generations_.prepare(next->certificate_sets);
+    auto prepared = prepare_certificates(next->certificate_sets);
     if (!prepared) {
       return std::unexpected(std::move(prepared.error()));
     }
     certificates = std::move(*prepared);
   }
   attempt->certificates = certificates;
+  record.certificates = certificates;
+  record.pin_certificates();
   auto roots = std::make_shared<StaticRoots>();
   for (const auto path : root_paths) {
     auto root = StaticFileRoot::open(path);
@@ -536,6 +544,7 @@ ConfigManager::apply_locked(ParsedConfig parsed) {
     roots->directories.emplace(std::string(path), std::move(*root));
   }
   attempt->roots = roots;
+  record.roots = roots;
   for (auto &worker : attempt->workers) {
     worker.upstreams = UpstreamPool::prepare(*next);
     worker.fds.reserve(attempt->add.size());
@@ -614,12 +623,6 @@ ConfigManager::apply_locked(ParsedConfig parsed) {
   attempt->withdraw_tickets = workers_.tickets_ != nullptr;
   attempt->tickets = tickets.get();
 
-  // All allocations and retirement records precede delivery and Commit.
-  retire_route_text(current_);
-  if (tls_control) {
-    workers_.tls_generations_.stage(certificates);
-  }
-
   const auto abort = [&] {
     {
       std::lock_guard decision(attempt->mutex);
@@ -636,6 +639,8 @@ ConfigManager::apply_locked(ParsedConfig parsed) {
     if (workers_.stopping_) {
       return std::unexpected("shutdown requested");
     }
+    // The full ownership record and its credits precede mailbox delivery.
+    generations.stage(std::move(record));
     attempt->admitted = true;
     workers_.pending_ = attempt;
   }
@@ -730,15 +735,10 @@ ConfigManager::apply_locked(ParsedConfig parsed) {
     std::lock_guard state(workers_.state_);
     std::lock_guard decision(attempt->mutex);
     if (!workers_.stopping_ && attempt->decision == ReloadDecision::Preparing) {
-      attempt->old_snapshot = std::move(current_);
-      attempt->old_roots = std::move(current_roots_);
-      current_ = next;
-      current_roots_ = roots;
+      current_ = snapshot;
+      generations.publish(*snapshot);
       workers_.retired_tickets_ = std::move(workers_.tickets_);
       workers_.tickets_ = std::move(tickets);
-      if (tls_control) {
-        workers_.tls_generations_.publish(certificates);
-      }
       ++next_generation_;
       attempt->decision = ReloadDecision::Committed;
       published = true;

@@ -31,7 +31,7 @@ is enforced in code, and how it is tested.
 | I5  | Applying config on a worker is infallible                                                             | M5.04 installs prepared listener resources after Commit                                                       |
 | I6  | Every byte stream has a bounded queue with watermarks                                                 | `limits.queue_*_watermark`; relay design in ARCHITECTURE §7 (M3)                                                                        |
 | I7  | No heap allocation on the data path; shed load, never `terminate()`                                   | Fixed-capacity pools, `conns_rejected`, SQ-full handling                                                                                |
-| I8  | Connections store stable ids, never pointers into a snapshot; old snapshots die on the control thread | Stable IDs are implemented. M5.14 must cover final ownership after an ACK timeout                                                                   |
+| I8  | Connections store stable ids, never pointers into a snapshot; retired runtime backing dies on the control thread | M5.14 covers final ownership after an ACK timeout                                                                   |
 | I9  | Every wait has a deadline                                                                             | `TimerWheel`, `DeadlineKind`, limits table                                                                                              |
 | I10 | Never hold a provided buffer across an idle period                                                    | `BufferRing::Lease` is for one recv→process→send step                                                                                   |
 
@@ -147,7 +147,7 @@ Tests/CI must assert `stale_events == 0` (integration tests do).
 
 ## I5 — Infallible apply
 
-Control prepares snapshots and sockets and workers reserve actual listener handles before Commit. Each worker consumes its reserved resources during installation. A full SQ defers accept arming while the installed slot retains its FD. M5.14 extends accounting and retirement to transitively retained resources. [Transaction contract](CONFIG_AND_RELOAD.md#transaction-lifecycle)
+Control prepares snapshots and sockets and workers reserve actual listener handles before Commit. Each worker consumes its reserved resources during installation. A full SQ defers accept arming while the installed slot retains its FD. M5.14 accounts for transitively retained generation resources through terminal handoff and last-owner release. [Transaction contract](CONFIG_AND_RELOAD.md#transaction-lifecycle)
 
 ## I6 — Bounded queues
 
@@ -168,7 +168,7 @@ cannot grow without limit.
 
 - Connections keep `ListenerId`/`RouteBinding`/`UpstreamId`, and look things up
   per request, so keep-alive connections see new config on their next request.
-- A worker hands off its old snapshot before ACK. Active work pins only the prepared resources it needs. Control retains the handoff owner through terminal acknowledgement even after ACK timeout. M5.14 extends control-side retirement to outstanding transitive pins and I/O quiescence.
+- A worker hands off its old snapshot before ACK. Active work pins only the prepared resources it needs. Control retains the handoff owner through terminal acknowledgement even after ACK timeout. While runtime accounting is open, control retains private backing until public loans end and the applicable I/O ownership conditions are met. After join, surviving administrative loans own ordinary configuration data until their final release. [Generation retirement](CONFIG_AND_RELOAD.md#transaction-lifecycle)
 
 ## I9 — Deadlines
 

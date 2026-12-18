@@ -9,8 +9,8 @@
 #include "coring5/config/Snapshot.hpp"
 #include "coring5/obs/AccessLog.hpp"
 #include "coring5/obs/Metrics.hpp"
+#include "coring5/runtime/ConfigGenerations.hpp"
 #include "coring5/runtime/Mailbox.hpp"
-#include "coring5/runtime/TlsConfig.hpp"
 #include "coring5/runtime/Worker.hpp"
 #include <expected>
 #include <memory>
@@ -56,7 +56,7 @@ private:
                 Millis startup_timeout, StartupHooks hooks);
 
   // Own the control-side anchors until the workers have joined.
-  TlsGenerations tls_generations_;
+  ConfigGenerations generations_;
   OpenSslTicketKeys::Owner tickets_;
   OpenSslTicketKeys::Owner retired_tickets_;
   std::vector<std::unique_ptr<Mailbox>> mailboxes_;

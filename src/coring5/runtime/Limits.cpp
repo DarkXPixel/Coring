@@ -1,5 +1,6 @@
 #include "coring5/net/IdleUpstreams.hpp"
 #include "coring5/runtime/ConfigManager.hpp"
+#include "coring5/runtime/TlsConfig.hpp"
 
 #include <format>
 #include <sched.h>
@@ -159,6 +160,7 @@ std::string ConfigManager::limits() {
     if (!lock) {
       out += "fd_budget=unavailable tls_catalogues=unavailable "
              "reason=control_busy\n";
+      out += "generation_retention=unavailable reason=control_busy\n";
     } else {
       for (std::size_t w = 0; w < affinity.size(); ++w) {
         affinity[w] = effective_affinity(workers_.metrics()[w]);
@@ -174,17 +176,58 @@ std::string ConfigManager::limits() {
       } else {
         write("fd_budget=unavailable reason=\"{}\"\n", fd.error());
       }
-      write(
-          "tls_catalogues=sampled retained={} capacity={} retained_sets={} "
-          "unused_records={} "
-          "control_initialized={} control_budget_bytes={} "
-          "worker_budget_bytes={} session_budget_bytes={} "
-          "contiguous_arena_available=unavailable\n",
-          workers_.tls_generations_.retained(), TlsGenerations::kMaxGenerations,
-          workers_.tls_generations_.retained_sets(),
-          TlsGenerations::kMaxGenerations - workers_.tls_generations_.retained(),
-          workers_.tls_initialized_,
-          arenas.control_bytes, arenas.worker_bytes, arenas.session_bytes);
+      const auto &generations = workers_.generations_;
+      std::shared_ptr<const ConfigSnapshot> pending_snapshot;
+      {
+        std::lock_guard state(workers_.state_);
+        if (const auto &attempt = workers_.pending_) {
+          pending_snapshot = attempt->snapshot;
+        }
+      }
+      std::size_t tls_records = 0;
+      std::size_t tls_sets = 0;
+      if (workers_.running_) {
+        write("generation_retention=sampled active={} occupied={} capacity={} "
+              "reserved_bytes={} capacity_bytes={} released_records={} "
+              "pending_generation={} rejected_preparations={}\n",
+              generations.published(), generations.retained(),
+              ConfigGenerations::kCapacity, generations.reserved_bytes(),
+              ConfigGenerations::kByteCapacity, generations.released(),
+              pending_snapshot ? pending_snapshot->generation : 0,
+              generations.rejected());
+      } else {
+        write("generation_retention=closed administrative_generation={} "
+              "administrative_snapshot=true released_records={}\n",
+              snapshot->generation, generations.released());
+      }
+      for (const auto &record : generations.records()) {
+        if (record.generation == 0) {
+          continue;
+        }
+        tls_records += bool(record.certificates) || !record.sets.empty();
+        tls_sets += record.sets.size();
+        write("generation_record={} state={} reserved_bytes={} "
+              "snapshot_anchor={} roots_anchor={} route_anchors={} "
+              "tls_catalogue_anchor={} tls_set_anchors={}\n",
+              record.generation,
+              generations.is_active(record) ? "active"
+              : record.snapshot &&
+                      record.snapshot->get() == pending_snapshot.get()
+                  ? "pending"
+                  : "retiring",
+              record.reserved_bytes, bool(record.snapshot), bool(record.roots),
+              record.routes.size(), bool(record.certificates),
+              record.sets.size());
+      }
+      write("tls_catalogues=sampled retained={} capacity={} retained_sets={} "
+            "unused_records={} "
+            "control_initialized={} control_budget_bytes={} "
+            "worker_budget_bytes={} session_budget_bytes={} "
+            "contiguous_arena_available=unavailable\n",
+            tls_records, ConfigGenerations::kCapacity, tls_sets,
+            ConfigGenerations::kCapacity - generations.retained(),
+            workers_.tls_initialized_, arenas.control_bytes,
+            arenas.worker_bytes, arenas.session_bytes);
     }
   }
 

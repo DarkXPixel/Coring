@@ -102,15 +102,21 @@ struct ListenerReload {
   std::vector<ListenerId> remove;
   std::vector<ListenerReuse> reuse;
   std::shared_ptr<const ConfigSnapshot> snapshot;
+  bool withdraw_tickets{false};
+
+private:
+  friend class ConfigManager;
+  friend class WorkerGroup;
+  template <class RingT, class BufferRingT> friend class BasicWorker;
+
+  // Terminal delivery releases runtime backing on control even if a
+  // mailbox observer keeps the attempt and its administrative snapshot.
+  void release_runtime() noexcept;
+
   std::shared_ptr<const StaticRoots> roots;
   std::shared_ptr<const PreparedTls> certificates;
   std::shared_ptr<ReloadAck> tls_reservation;
   const OpenSslTicketKeys *tickets{nullptr};
-  bool withdraw_tickets{false};
-
-  // Control-side lifetime anchors through terminal handoff.
-  std::shared_ptr<const ConfigSnapshot> old_snapshot;
-  std::shared_ptr<const StaticRoots> old_roots;
 };
 
 #ifdef CORING5_FAKE_RING

@@ -401,24 +401,22 @@ TEST(L4, ReloadChangingBackendsAffectsNewConnections) {
   });
   Stack s;
   ASSERT_EQ(s.start(l4_config(1, addr(a.port()))), "");
-  {
-    Client c(s.port());
-    ASSERT_TRUE(c.send_all("q"));
-    EXPECT_EQ(c.recv_n(1), "q");
-  }
-  // Same listener (name+address) with a different upstream: the port is the
-  // one the listener already holds, so reuse it.
   const auto port = s.port();
-  auto cfg = l4_config(1, addr(b.port()));
-  const auto pos = cfg.find("127.0.0.1:0");
-  cfg.replace(pos, std::string("127.0.0.1:0").size(),
-              "127.0.0.1:" + std::to_string(port));
-  auto first = l4_config(1, addr(a.port()));
-  (void)first;
-  // The first config used port 0, so the listener identity differs; a plain
-  // reload therefore replaces the listener. That is fine: check the result.
-  ASSERT_EQ(s.reload(cfg), "");
-  Client c(s.port());
+  Client established(port);
+  ASSERT_TRUE(established.connected());
+  ASSERT_TRUE(established.send_all("q"));
+  ASSERT_EQ(established.recv_n(1), "q");
+  const auto original = std::weak_ptr(s.config->current());
+
+  // With the same name and configured address, new dials use the new epoch
+  // while the established relay keeps both of its existing descriptors.
+  ASSERT_EQ(s.reload(l4_config(1, addr(b.port()))), "");
+  s.config->reap_reload();
+  EXPECT_TRUE(original.expired());
+  EXPECT_EQ(s.port(), port);
+  ASSERT_TRUE(established.send_all("old"));
+  EXPECT_EQ(established.recv_n(3), "old");
+  Client c(port);
   ASSERT_TRUE(c.connected());
   EXPECT_EQ(c.recv_n(1), "B");
   EXPECT_EQ(s.sum(&WorkerMetrics::stale_events), 0U);
