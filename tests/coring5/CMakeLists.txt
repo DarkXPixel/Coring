@@ -22,6 +22,13 @@ function(coring5_add_test name)
 endfunction()
 
 # ---- pure unit tests (no kernel features needed) -----------------------------
+coring5_add_test(coring5_unit_memory_accounting
+  SOURCES unit/memory_plan_test.cpp unit/memory_budget_test.cpp unit/memory_budget_model_test.cpp
+          unit/memory_budget_remediation_test.cpp
+  LIBS coring5_runtime_memory)
+coring5_enable_warnings(coring5_unit_memory_accounting)
+target_link_options(coring5_unit_memory_accounting PRIVATE "-Wl,--wrap=_Znwm"
+  "-Wl,--wrap=pthread_mutex_unlock")
 coring5_add_test(coring5_unit_base   SOURCES unit/base_test.cpp   LIBS coring5_base)
 coring5_add_test(coring5_unit_mem    SOURCES unit/handle_pool_test.cpp LIBS coring5_mem)
 coring5_add_test(coring5_unit_optag  SOURCES unit/optag_test.cpp  LIBS coring5_io)

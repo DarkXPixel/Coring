@@ -96,11 +96,16 @@ coring5_module(proto_http3 SOURCES proto/http3/Http3Conn.cpp DEPS io)
 
 # ---- runtime + control --------------------------------------------------------
 coring5_module(control SOURCES control/ControlServer.cpp SYSTEM_DEPS Threads::Threads)
+# Independent runtime accounting. Keep its link closure separate from the
+# runtime adapters so the model can be exercised without Loader, TLS or ring.
+coring5_module(runtime_memory
+  SOURCES runtime/MemoryBudget.cpp runtime/MemoryPlan.cpp
+  DEPS base SYSTEM_DEPS Threads::Threads)
 coring5_module(runtime
   SOURCES
     runtime/Mailbox.cpp runtime/Worker.cpp runtime/WorkerGroup.cpp
     runtime/ConfigGenerations.cpp runtime/ConfigManager.cpp runtime/Daemon.cpp runtime/Limits.cpp runtime/TlsConfig.cpp
-  DEPS handlers io net upstream http proto_l4 proto_http1conn proto_http2 proto_http3 control config obs tls
+  DEPS runtime_memory handlers io net upstream http proto_l4 proto_http1conn proto_http2 proto_http3 control config obs tls
   SYSTEM_DEPS Threads::Threads)
 if(CORING5_M5_ARENA_AUDIT)
   target_compile_definitions(coring5_runtime PRIVATE CORING5_M5_ARENA_AUDIT)

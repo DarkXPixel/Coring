@@ -230,7 +230,43 @@ at startup. A protocol with no listener has capacity 0 and allocates nothing.
 
 ### Process memory budget
 
-M5.01 introduces one process ledger. Control grants finite credits to worker-local pools so ordinary acquisition touches only worker-owned state. Reserve the entire cost and any overlap before preparing a resource. Failed preparation rolls back the grant, while a kernel-visible or retiring allocation stays charged. A byte has one backing owner. Shared pins constrain its release and may be attributed to several generations without duplicating its backing charge.
+[M5.01 Batch II-A](../TODO.md#m5-01-batch-ii-a) is independently accepted as the
+`coring5_runtime_memory` library. Production process-memory enforcement is pending.
+The library accepts supplied limits, layouts and observations. Configuration through
+`runtime.max_memory`, TOML preparation, daemon startup admission, cgroup sampling,
+worker memory admission and TLS and ConfigGenerations accounting are future integration.
+
+- **Sizing.** `MemorySize` checks byte arithmetic, alignment, rounding and exact
+  integer narrowing. `MemoryPlan` uses explicit capacities and physical layouts
+  to compute deterministic extent costs or conservative bounds, tracks external
+  uncertainty separately and rejects missing inputs. Shared mappings count once.
+- **State and admission.** One shared `BudgetState` moves through Bootstrap,
+  Runtime, Closing and Closed. Closing ends new grants while outstanding owners
+  retain the state for late returns. One mutex serializes multi-class admission,
+  charge transitions and observation updates. A grant checks both limits before
+  debiting fixed and dynamic credit together. Bootstrap separately funds dedicated
+  progress credit. Embedded progress is an attribution of the physical owner's
+  existing charge.
+- **Ownership and release.** Move-only reservations can split before allocation.
+  Materializing a split portion transfers its pending credit to a move-only backing
+  charge, preserving the unspent reservation. Cancelling returns unused credit.
+  Physical teardown runs outside the mutex and the physical owner confirms release
+  before backing credit is returned. Abandonment publishes retirement, retained
+  charge and growth inhibition in one transition. Eight quarantine slots retain
+  uncertain charges with incarnation-checked receipts. At capacity, the existing
+  owner retains the charge for later reconciliation.
+- **External epochs.** Capture ledger identity, epoch, membership and publication
+  revision before sampling. Applicable failure invalidates the current epoch even
+  after a financial revision. Failure from an obsolete epoch or membership leaves
+  the current observation valid. A positive sample needs a matching revision and
+  trustworthy data. Recovery needs a fresh basis taken after invalidation.
+  The epoch spends the external allowance once per grant. Internal returns leave
+  that epoch's debit intact. Deterministic inputs use zero own-memory attribution.
+
+The production design grants finite credits to worker-local pools so ordinary
+acquisition touches only worker-owned state. Reserve the entire cost and any overlap
+before preparation. Shared pins constrain release across generations while the
+physical backing receives one charge.
 
 | Budget class | Accounting treatment |
 | --- | --- |
@@ -244,7 +280,7 @@ M5.01 introduces one process ledger. Control grants finite credits to worker-loc
 
 Define **reserved** as outstanding authorized capacity credits, including unfulfilled preparation. **Committed** is the charged backing successfully prepared and held by Coring, including prepared, retiring and quarantined backing until release. **Used** is the occupied portion of that backing. A reserved progress allowance belongs inside the budget. Available admission credit excludes that allowance and all other outstanding reservations. Report mapped virtual bytes, process RSS and cgroup usage independently. Account deterministic pool metadata and library arenas directly. Estimate socket memory, extra kernel allocations, pinning overhead, uninstrumented library costs and allocator uncertainty separately with a safety margin. Track memlock and fd obligations in their native units. No internal ledger can predict exact RSS or all cgroup charges.
 
-Choose a finite effective ceiling from configured `runtime.max_memory` and available host resources. For each cgroup v2 ancestor inspect `memory.max` and `memory.current`, including charges from other processes. Use remaining headroom conservatively for *additional* commitments and avoid subtracting this process's existing usage twice. Use `memory.high` as an external pressure signal for throttling and reclamation. The internal ceiling remains explicit. Also inspect allowed CPUs, NUMA nodes, `RLIMIT_NOFILE`, `RLIMIT_MEMLOCK` and actual kernel capabilities. Check overflow on sums, products, rounding and conversions. Detect falling external headroom during service, suspend growth, trim optional idle resources and resume with hysteresis. [Linux memory controller](https://docs.kernel.org/admin-guide/cgroup-v2.html)
+Production integration will choose a finite effective ceiling from configured `runtime.max_memory` and available host resources. For each cgroup v2 ancestor inspect `memory.max` and `memory.current`, including charges from other processes. Use remaining headroom conservatively for *additional* commitments and avoid subtracting this process's existing usage twice. Use `memory.high` as an external pressure signal for throttling and reclamation. The internal ceiling remains explicit. Also inspect allowed CPUs, NUMA nodes, `RLIMIT_NOFILE`, `RLIMIT_MEMLOCK` and actual kernel capabilities. Check overflow on sums, products, rounding and conversions. Detect falling external headroom during service, suspend growth, trim optional idle resources and resume with hysteresis. [Linux memory controller](https://docs.kernel.org/admin-guide/cgroup-v2.html)
 
 The accepted M5.14 registry holds four total prepared, published or retiring entries and reserves up to 64 MiB for retained generation resources. Its local reservation covers snapshots, normalized route backing, ownership metadata and charged prepared C++ delivery storage. It charges shared backing conservatively in each retaining entry. Temporary preparation memory, allocator overhead, complete process RSS, TLS arenas, FD capacity and other separately funded classes have separate accounting. M5.01 must reconcile those charges in one ledger, attribute shared backing once, account for overlap and pending release, and protect the process progress reserve. [Reload lifecycle](CONFIG_AND_RELOAD.md#transaction-lifecycle)
 
